@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / '.env')
 DB_PATH = BASE / 'multitunnel.db'
-app = FastAPI(title='Multi-Tunnel Panel', version='1.1.0')
+app = FastAPI(title='Multi-Tunnel Panel', version='1.2.0')
 app.mount('/static', StaticFiles(directory=str(BASE / 'static')), name='static')
 SESSION_SECRET = os.getenv('MULTITUNNEL_SESSION_SECRET', 'CHANGE-THIS-SESSION-SECRET-BEFORE-PUBLIC-USE')
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, https_only=os.getenv('MULTITUNNEL_COOKIE_SECURE','0')=='1', same_site='lax')
@@ -1367,7 +1367,7 @@ def download_database_backup(request: Request):
 
 # --- APIs / agent telemetry ----------------------------------------------
 @app.get('/api/health')
-def health(): return {'ok':True,'product':'Multi-Tunnel Panel','version':'1.1.0','mode':'demo' if DEMO_MODE else 'management-core'}
+def health(): return {'ok':True,'product':'Multi-Tunnel Panel','version':'1.2.0','mode':'demo' if DEMO_MODE else 'management-core'}
 @app.get('/api/overview')
 def api_overview(request:Request):
     require_account(request,'admin')
