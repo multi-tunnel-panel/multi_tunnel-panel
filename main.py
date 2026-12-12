@@ -511,6 +511,7 @@ def dashboard(request:Request):
             'request':request,'account':a,'subs':subs,'subs_total':subs_total,
             'page':page,'pages':pages,'page_size':limit,'q':q,
             'format_bytes':format_bytes,'themes':SUBSCRIPTION_THEMES,'reseller_theme':reseller_theme})
+    refresh_node_health()
     page_c, off_c, lim_c = _page_params(request, 'c')
     page_n, off_n, lim_n = _page_params(request, 'n')
     q = (request.query_params.get('q') or '').strip()
