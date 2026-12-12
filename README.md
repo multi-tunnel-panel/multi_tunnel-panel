@@ -128,7 +128,7 @@ Allowed:
 1. Xray را با API محلی و سرویس StatsService اجرا کنید.
 2. آمار ترافیک کاربران را در policy فعال کنید.
 3. پورت API را فقط روی loopback نگه دارید؛ آن را روی اینترنت عمومی باز نکنید.
-4. در .env.agent مقدار XRAY_STATS_ENABLED=1 و XRAY_STATS_SERVER=127.0.0.1:10085 را تنظیم کنید.
+4. مسیر XRAY_CONFIG_PATH را از حالت comment خارج کنید و آن را به فایل واقعی Xray تنظیم کنید؛ سپس MULTITUNNEL_CORE=xray یا both، مقدار XRAY_STATS_ENABLED=1 و XRAY_STATS_SERVER=127.0.0.1:10085 را در .env.agent قرار دهید.
 
 نمونه اجزایی که باید با تنظیمات فعلی Xray خود ادغام کنید (کل فایل کانفیگ را با این قطعه جایگزین نکنید):
 
