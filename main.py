@@ -6,7 +6,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
 from datetime import datetime, timezone, date, timedelta
 from urllib.parse import quote, urlencode
-import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib
+import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
@@ -79,6 +79,12 @@ def init_db():
           id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, attempted_at TEXT NOT NULL, success INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS panel_settings(
           setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS dns_profiles(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+          node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          listen_ip TEXT NOT NULL DEFAULT '0.0.0.0', port INTEGER NOT NULL DEFAULT 5353,
+          upstreams_json TEXT NOT NULL, allowed_cidrs_json TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
         ''')
         # Safe additive migrations for databases created by earlier demo builds.
         cols={r['name'] for r in c.execute('PRAGMA table_info(accounts)')}
@@ -648,6 +654,99 @@ def delete_outbound(request:Request,outbound_id:int):
     with db() as c: c.execute('DELETE FROM outbounds WHERE id=?',(outbound_id,))
     audit(a['username'],'outbound.delete',str(outbound_id)); return redirect_tab('outbounds')
 
+
+# --- managed DNS forwarders with explicit client IP/CIDR ACLs --------------
+def _parse_dns_profile_inputs(listen_ip: str, port: int, upstreams_raw: str, allowed_raw: str):
+    try:
+        bind_ip = str(ipaddress.ip_address(listen_ip.strip()))
+    except ValueError:
+        raise HTTPException(400, 'Listen IP معتبر نیست')
+    if not 1 <= int(port) <= 65535:
+        raise HTTPException(400, 'پورت DNS باید بین 1 تا 65535 باشد')
+    try:
+        upstreams = json.loads(upstreams_raw)
+    except Exception:
+        upstreams = [x.strip() for x in upstreams_raw.replace(',', '\\n').splitlines() if x.strip()]
+    if not isinstance(upstreams, list) or not upstreams:
+        raise HTTPException(400, 'حداقل یک DNS upstream وارد کنید')
+    clean_upstreams = []
+    for item in upstreams:
+        value = item.get('address') if isinstance(item, dict) else item
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(400, 'آدرس upstream نامعتبر است')
+        value = value.strip()
+        # Unbound forward-addr accepts IP addresses; hostnames are intentionally rejected
+        # to avoid bootstrapping loops and ambiguous resolver behavior.
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            raise HTTPException(400, f'Upstream باید IP باشد: {value}')
+        clean_upstreams.append(value)
+    allowed = []
+    for item in allowed_raw.replace(',', '\\n').splitlines():
+        value = item.strip()
+        if not value:
+            continue
+        try:
+            allowed.append(str(ipaddress.ip_network(value, strict=False)))
+        except ValueError:
+            raise HTTPException(400, f'IP/CIDR مجاز نامعتبر است: {value}')
+    if not allowed:
+        raise HTTPException(400, 'برای جلوگیری از Open Resolver حداقل یک IP یا CIDR مجاز لازم است')
+    return bind_ip, int(port), list(dict.fromkeys(clean_upstreams)), list(dict.fromkeys(allowed))
+
+@app.get('/admin/dns', response_class=HTMLResponse)
+def dns_management_page(request: Request):
+    require_account(request, 'admin')
+    with db() as c:
+        profiles = [dict(x) for x in c.execute(
+            'SELECT d.*,n.name AS node_name FROM dns_profiles d JOIN nodes n ON n.id=d.node_id ORDER BY d.id DESC'
+        ).fetchall()]
+        nodes = [dict(x) for x in c.execute('SELECT id,name FROM nodes ORDER BY name').fetchall()]
+    return templates.TemplateResponse('dns.html', {'request': request, 'profiles': profiles, 'nodes': nodes})
+
+@app.post('/admin/dns')
+def create_dns_profile(
+    request: Request, name: str = Form(...), node_id: str = Form(...),
+    listen_ip: str = Form('0.0.0.0'), port: int = Form(5353),
+    upstreams: str = Form(...), allowed_cidrs: str = Form(...)
+):
+    account = require_account(request, 'admin')
+    bind_ip, dns_port, servers, cidrs = _parse_dns_profile_inputs(listen_ip, port, upstreams, allowed_cidrs)
+    if len(name.strip()) < 2:
+        raise HTTPException(400, 'نام DNS باید حداقل دو حرف باشد')
+    with db() as c:
+        if not c.execute('SELECT id FROM nodes WHERE id=?', (node_id,)).fetchone():
+            raise HTTPException(404, 'نود پیدا نشد')
+        c.execute('''INSERT INTO dns_profiles(name,node_id,listen_ip,port,upstreams_json,allowed_cidrs_json,created_at)
+                     VALUES(?,?,?,?,?,?,?)''',
+                  (name.strip()[:80], node_id, bind_ip, dns_port, json.dumps(servers), json.dumps(cidrs), now()))
+        profile_id = c.execute('SELECT last_insert_rowid()').fetchone()[0]
+    audit(account['username'], 'dns.create', f'{name} · {node_id} · {len(cidrs)} ACL entries')
+    return RedirectResponse('/admin/dns', status_code=303)
+
+@app.post('/admin/dns/{profile_id}/toggle')
+def toggle_dns_profile(request: Request, profile_id: int):
+    account = require_account(request, 'admin')
+    with db() as c:
+        row = c.execute('SELECT enabled,name FROM dns_profiles WHERE id=?', (profile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'DNS profile پیدا نشد')
+        c.execute('UPDATE dns_profiles SET enabled=? WHERE id=?', (0 if row['enabled'] else 1, profile_id))
+    audit(account['username'], 'dns.toggle', row['name'])
+    return RedirectResponse('/admin/dns', status_code=303)
+
+@app.post('/admin/dns/{profile_id}/delete')
+def delete_dns_profile(request: Request, profile_id: int):
+    account = require_account(request, 'admin')
+    with db() as c:
+        row = c.execute('SELECT name FROM dns_profiles WHERE id=?', (profile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'DNS profile پیدا نشد')
+        c.execute('DELETE FROM dns_profiles WHERE id=?', (profile_id,))
+    audit(account['username'], 'dns.delete', row['name'])
+    return RedirectResponse('/admin/dns', status_code=303)
+
 # --- clients and subscriptions -------------------------------------------
 def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_theme=''):
     sid=secrets.token_urlsafe(12).replace('-','').replace('_','')
@@ -1034,7 +1133,21 @@ def desired_state(node_id: str, authorization: str | None = Header(default=None)
         if d['protocol'] not in PROXY_INBOUND_PROTOCOLS: continue
         cfg=load_inbound_cfg(d)
         inbounds.append({'id':d['id'],'name':d['name'],'protocol':d['protocol'],'port':d['port'],'tag':f"mt-in-{d['id']}",'config':cfg})
-    return {'node_id':node_id,'outbounds':outbounds,'users':users,'inbounds':inbounds,'user_count':len(users),'generated_at':now()}
+    with db() as c:
+        dns_rows = c.execute('''SELECT id,name,listen_ip,port,upstreams_json,allowed_cidrs_json
+                                FROM dns_profiles WHERE node_id=? AND enabled=1 ORDER BY id''', (node_id,)).fetchall()
+    dns_profiles = []
+    for row in dns_rows:
+        d = dict(row)
+        try:
+            upstreams = json.loads(d.pop('upstreams_json'))
+            allowed_cidrs = json.loads(d.pop('allowed_cidrs_json'))
+        except Exception:
+            continue
+        dns_profiles.append({'id': d['id'], 'name': d['name'], 'listen_ip': d['listen_ip'],
+                             'port': d['port'], 'upstreams': upstreams, 'allowed_cidrs': allowed_cidrs})
+    return {'node_id':node_id,'outbounds':outbounds,'users':users,'inbounds':inbounds,
+            'dns_profiles':dns_profiles,'user_count':len(users),'generated_at':now()}
 
 @app.get('/api/state')
 def state(request:Request):
