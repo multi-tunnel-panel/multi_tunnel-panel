@@ -3,6 +3,7 @@
 import os, time, json, shutil, subprocess, hashlib, re, ipaddress, tempfile
 from pathlib import Path
 import requests
+import psutil
 
 MASTER=os.getenv('MULTITUNNEL_MASTER_URL','').rstrip('/')
 TOKEN=os.getenv('MULTITUNNEL_API_TOKEN','')
@@ -12,11 +13,14 @@ APPLY=os.getenv('MULTITUNNEL_APPLY','0')=='1'
 CONFIG=Path(os.getenv('SINGBOX_CONFIG_PATH','/etc/sing-box/config.json'))
 BINARY=os.getenv('SINGBOX_BINARY','/usr/bin/sing-box')
 SERVICE=os.getenv('SINGBOX_SERVICE','sing-box')
+UNBOUND_CONFIG=Path(os.getenv('UNBOUND_CONFIG_PATH','/etc/unbound/unbound.conf.d/multitunnel-managed.conf'))
+UNBOUND_BINARY=os.getenv('UNBOUND_CHECKCONF','/usr/sbin/unbound-checkconf')
+UNBOUND_SERVICE=os.getenv('UNBOUND_SERVICE','unbound')
 WG_DIR=Path(os.getenv('WIREGUARD_CONFIG_DIR','/etc/wireguard'))
 OVPN_DIR=Path(os.getenv('OPENVPN_CLIENT_DIR','/etc/openvpn/client'))
 ALLOWED_SB={'direct','block','socks','http','shadowsocks','vless','vmess','trojan','hysteria2','tuic'}
 
-s=requests.Session(); s.headers.update({'Authorization':'Bearer '+TOKEN,'User-Agent':'MultiTunnel-NodeAgent/1.1'})
+s=requests.Session(); s.headers.update({'Authorization':'Bearer '+TOKEN,'User-Agent':'MultiTunnel-NodeAgent/1.2'})
 
 def run(argv, timeout=30):
     return subprocess.run(argv,capture_output=True,text=True,timeout=timeout)
@@ -195,6 +199,91 @@ def apply_openvpn(items):
         results.append({'driver':'openvpn','id':item['id'],'status':'started_config_written'})
     return results
 
+
+def apply_managed_dns(profiles):
+    """Render and safely apply an Unbound forwarder with explicit source-IP ACLs."""
+    profiles = profiles or []
+    lines = [
+        "# Managed by Multi-Tunnel Node Agent. Do not edit by hand.",
+        "server:",
+        "    hide-identity: yes",
+        "    hide-version: yes",
+        "    harden-glue: yes",
+        "    harden-dnssec-stripped: yes",
+    ]
+    for profile in profiles:
+        pid = int(profile['id'])
+        listen_ip = str(ipaddress.ip_address(profile['listen_ip']))
+        port = int(profile['port'])
+        if not 1 <= port <= 65535:
+            raise ValueError(f"DNS profile {pid}: invalid port")
+        upstreams = profile.get('upstreams') or []
+        allowed = profile.get('allowed_cidrs') or []
+        if not upstreams or not allowed:
+            raise ValueError(f"DNS profile {pid}: upstreams and IP allowlist are required")
+        lines.append(f"    interface: {listen_ip}@{port}")
+        lines.append("    access-control: 0.0.0.0/0 refuse")
+        lines.append("    access-control: ::/0 refuse")
+        for cidr in allowed:
+            network = ipaddress.ip_network(cidr, strict=False)
+            if network.prefixlen == 0:
+                raise ValueError("DNS allowlist cannot contain a public /0 network")
+            lines.append(f"    access-control: {network.with_prefixlen} allow")
+        lines.extend([
+            "    do-not-query-localhost: no",
+            "    qname-minimisation: yes",
+            "",
+            'forward-zone:',
+            '    name: "."',
+            '    forward-first: no',
+        ])
+        for upstream in upstreams:
+            ip = str(ipaddress.ip_address(upstream))
+            lines.append(f"    forward-addr: {ip}")
+        lines.append("")
+    content = "\n".join(lines) + "\n" if profiles else ""
+    UNBOUND_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if not Path(UNBOUND_BINARY).exists():
+        if APPLY:
+            raise RuntimeError('unbound-checkconf is missing; install unbound before applying DNS profiles')
+        return {'status': 'waiting_for_unbound', 'profiles': len(profiles)}
+    temp = UNBOUND_CONFIG.with_name(UNBOUND_CONFIG.name + '.candidate')
+    backup = UNBOUND_CONFIG.with_name(UNBOUND_CONFIG.name + '.bak')
+    try:
+        if profiles:
+            write_private(temp, content)
+            check_candidate = run([UNBOUND_BINARY, str(temp)], 20)
+            if check_candidate.returncode:
+                raise RuntimeError('Unbound candidate validation failed: ' + (check_candidate.stderr or check_candidate.stdout)[-1000:])
+        if not APPLY:
+            return {'status': 'validated_only', 'profiles': len(profiles)}
+        had_old = UNBOUND_CONFIG.exists()
+        if had_old:
+            shutil.copy2(UNBOUND_CONFIG, backup)
+        if profiles:
+            Path(temp).replace(UNBOUND_CONFIG)
+        else:
+            UNBOUND_CONFIG.unlink(missing_ok=True)
+        check = run([UNBOUND_BINARY], 20)
+        if check.returncode:
+            if had_old and backup.exists():
+                shutil.copy2(backup, UNBOUND_CONFIG)
+            elif not had_old:
+                UNBOUND_CONFIG.unlink(missing_ok=True)
+            raise RuntimeError('Unbound config validation failed; previous file restored: ' + (check.stderr or check.stdout)[-1000:])
+        reload_result = run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
+        if reload_result.returncode:
+            if had_old and backup.exists():
+                shutil.copy2(backup, UNBOUND_CONFIG)
+            elif not had_old:
+                UNBOUND_CONFIG.unlink(missing_ok=True)
+            run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
+            raise RuntimeError('Unbound reload failed; previous configuration restored')
+        return {'status': 'applied', 'profiles': len(profiles)}
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def apply_all(items):
     # sing-box is only touched if there are sing-box or DNS entries.
     if any(x.get('type') in ALLOWED_SB or x.get('type')=='dns' for x in items): sb=apply_singbox(items)
@@ -207,6 +296,8 @@ XRAY_CONFIG=Path(os.getenv('XRAY_CONFIG_PATH','')) if os.getenv('XRAY_CONFIG_PAT
 XRAY_BINARY=os.getenv('XRAY_BINARY','/usr/local/bin/xray')
 XRAY_SERVICE=os.getenv('XRAY_SERVICE','xray')
 CORE_ENGINE=os.getenv('MULTITUNNEL_CORE','singbox').lower()  # singbox | xray | both
+XRAY_STATS_ENABLED=os.getenv('XRAY_STATS_ENABLED','0')=='1'
+XRAY_STATS_SERVER=os.getenv('XRAY_STATS_SERVER','127.0.0.1:10085')
 
 def _users_for_protocol(protocol, users):
     p=(protocol or '').upper()
@@ -217,12 +308,12 @@ def _users_for_protocol(protocol, users):
         name=str(u.get('username') or u.get('sub_id') or 'user')[:64]
         if p in ('VLESS','VMESS','TUIC'):
             if not uuid: continue
-            entry={'name':name,'uuid':uuid}
+            entry={'name':name,'email':str(u.get('email') or u.get('sub_id') or name),'uuid':uuid}
             if password: entry['password']=password
             out.append(entry)
         elif p in ('TROJAN','HYSTERIA2','SHADOWSOCKS'):
             if not password: continue
-            entry={'name':name,'password':password}
+            entry={'name':name,'email':str(u.get('email') or u.get('sub_id') or name),'password':password}
             if uuid: entry['uuid']=uuid
             out.append(entry)
     return out
@@ -348,14 +439,17 @@ def merge_xray_users(existing, inbounds, users):
         panel=by_port.get(port) or {}
         ulist=_users_for_protocol(panel.get('protocol') or protocol, users)
         if protocol in ('vless','vmess'):
-            settings['clients']=[{'id':u['uuid'],'email':u['name'],'level':0} for u in ulist]
+            settings['clients']=[{'id':u['uuid'],'email':u.get('email',u['name']),'level':0} for u in ulist]
             inbound['settings']=settings
         elif protocol=='trojan':
-            settings['clients']=[{'password':u['password'],'email':u['name']} for u in ulist]
+            settings['clients']=[{'password':u['password'],'email':u.get('email',u['name'])} for u in ulist]
             inbound['settings']=settings
         elif protocol=='shadowsocks':
             if ulist:
-                settings['password']=ulist[0]['password']
+                if len(ulist)==1:
+                    settings['password']=ulist[0]['password']
+                else:
+                    settings['clients']=[{'password':u['password'],'email':u.get('email',u['name'])} for u in ulist]
                 inbound['settings']=settings
     doc['inbounds']=ibs
     return doc
@@ -398,11 +492,54 @@ def apply_users(inbounds, users):
         result['singbox']=apply_singbox_users(inbounds, users)
     return result
 
+def collect_xray_user_counters():
+    """Read cumulative per-user counters from an enabled Xray Stats API."""
+    if not XRAY_STATS_ENABLED or not Path(XRAY_BINARY).exists():
+        return []
+    try:
+        result=run([XRAY_BINARY,'api','statsquery',f'--server={XRAY_STATS_SERVER}','-pattern','user>>>'],12)
+        if result.returncode:
+            return []
+        payload=json.loads(result.stdout or '{}')
+        totals={}
+        for item in payload.get('stat',[]):
+            name=str(item.get('name',''))
+            match=re.match(r'^user>>>(.+?)>>>traffic>>>(uplink|downlink)$',name)
+            if not match:
+                continue
+            email,direction=match.groups()
+            parts=email.split('::',1)
+            sub_id=parts[0]
+            device_key=parts[1] if len(parts)==2 else 'legacy'
+            key=(sub_id,device_key)
+            try:
+                value=max(0,int(item.get('value',0)))
+            except (TypeError,ValueError):
+                continue
+            totals.setdefault(key,{'sub_id':sub_id,'device_key':device_key,'uplink_bytes':0,'downlink_bytes':0})
+            totals[key]['uplink_bytes' if direction=='uplink' else 'downlink_bytes'] += value
+        return list(totals.values())
+    except Exception as exc:
+        print('xray stats warning:',str(exc)[:300],flush=True)
+        return []
+
+def collect_metrics():
+    """Return real host utilization percentages for the Master heartbeat."""
+    vm = psutil.virtual_memory()
+    disk_path = '/'
+    du = psutil.disk_usage(disk_path)
+    return {
+        'cpu_percent': float(psutil.cpu_percent(interval=0.2)),
+        'memory_percent': float(vm.percent),
+        'disk_percent': float(du.percent),
+    }
+
 def main():
     if not MASTER or not TOKEN or not NODE_ID:
         raise SystemExit('Set MULTITUNNEL_MASTER_URL, MULTITUNNEL_API_TOKEN and MULTITUNNEL_NODE_ID')
     last_out=''
     last_users=''
+    last_dns=''
     while True:
         try:
             try:
@@ -412,6 +549,7 @@ def main():
                 items=payload.get('outbounds',[])
                 users=payload.get('users',[])
                 inbounds=payload.get('inbounds',[])
+                dns_profiles=payload.get('dns_profiles',[])
             except Exception:
                 r=s.get(f'{MASTER}/api/nodes/{NODE_ID}/desired-outbounds',timeout=12)
                 r.raise_for_status()
@@ -422,9 +560,11 @@ def main():
                 up=ur.json()
                 users=up.get('users',[])
                 inbounds=up.get('inbounds',[])
+                dns_profiles=payload.get('dns_profiles',[])
 
             dig_out=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()
             dig_users=hashlib.sha256(json.dumps({'u':users,'i':inbounds},sort_keys=True).encode()).hexdigest()
+            dig_dns=hashlib.sha256(json.dumps(dns_profiles,sort_keys=True).encode()).hexdigest()
             result={}
             if dig_out!=last_out:
                 result['outbounds']=apply_all(items)
@@ -432,10 +572,13 @@ def main():
             if dig_users!=last_users:
                 result['users']=apply_users(inbounds, users)
                 last_users=dig_users
+            if dig_dns!=last_dns:
+                result['dns']=apply_managed_dns(dns_profiles)
+                last_dns=dig_dns
             if result:
                 print(json.dumps({'status':'synced','result':result,'user_count':len(users)},ensure_ascii=False),flush=True)
             try:
-                s.post(f'{MASTER}/api/nodes/heartbeat',json={'node_id':NODE_ID,'cpu_percent':0,'memory_percent':0,'disk_percent':0},timeout=8)
+                s.post(f'{MASTER}/api/nodes/heartbeat',json={'node_id':NODE_ID,**collect_metrics()},timeout=8)
             except Exception:
                 pass
         except Exception as e:
