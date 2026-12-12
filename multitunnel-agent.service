@@ -1,0 +1,19 @@
+[Unit]
+Description=Multi-Tunnel Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/multitunnel-agent
+EnvironmentFile=/opt/multitunnel-agent/.env.agent
+ExecStart=/opt/multitunnel-agent/.venv/bin/python /opt/multitunnel-agent/node_agent.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
