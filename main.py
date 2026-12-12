@@ -1,5 +1,6 @@
 from fastapi import FastAPI, Request, Header, HTTPException, Form, Query
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, FileResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
@@ -1050,6 +1051,34 @@ def clash_subscription(subscription_id: str):
     if not ok: raise HTTPException(410, reason)
     r = ensure_client_creds(r)
     return PlainTextResponse(subscription_payload_clash(r), media_type='text/yaml; charset=utf-8')
+
+
+# --- administrator database backup ----------------------------------------
+@app.get('/admin/backup')
+def download_database_backup(request: Request):
+    account = require_account(request, 'admin')
+    fd, backup_path = tempfile.mkstemp(prefix='multitunnel-backup-', suffix='.sqlite3')
+    os.close(fd)
+    try:
+        source = sqlite3.connect(DB_PATH, timeout=30)
+        destination = sqlite3.connect(backup_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        audit(account['username'], 'database.backup', 'SQLite consistent snapshot')
+        filename = 'multi-tunnel-backup-' + datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S') + '.sqlite3'
+        return FileResponse(
+            backup_path,
+            media_type='application/vnd.sqlite3',
+            filename=filename,
+            background=BackgroundTask(lambda: os.path.exists(backup_path) and os.unlink(backup_path)),
+        )
+    except Exception:
+        if os.path.exists(backup_path):
+            os.unlink(backup_path)
+        raise
 
 # --- APIs / agent telemetry ----------------------------------------------
 @app.get('/api/health')
