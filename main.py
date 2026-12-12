@@ -60,7 +60,7 @@ def init_db():
           id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, sub_id TEXT UNIQUE NOT NULL,
           owner_id INTEGER NOT NULL REFERENCES accounts(id), plan TEXT NOT NULL, quota_gb INTEGER NOT NULL,
           used_gb REAL NOT NULL DEFAULT 0, expiry TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL, note TEXT DEFAULT '');
+          created_at TEXT NOT NULL, note TEXT DEFAULT '', assigned_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL);
         CREATE TABLE IF NOT EXISTS nodes(
           id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, region TEXT DEFAULT '',
           status TEXT NOT NULL DEFAULT 'pending', cpu REAL DEFAULT 0, ram REAL DEFAULT 0, disk REAL DEFAULT 0,
@@ -86,6 +86,11 @@ def init_db():
           listen_ip TEXT NOT NULL DEFAULT '0.0.0.0', port INTEGER NOT NULL DEFAULT 5353,
           upstreams_json TEXT NOT NULL, allowed_cidrs_json TEXT NOT NULL,
           enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS node_user_counters(
+          node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          sub_id TEXT NOT NULL REFERENCES managed_subscriptions(sub_id) ON DELETE CASCADE,
+          uplink_bytes INTEGER NOT NULL DEFAULT 0, downlink_bytes INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL, PRIMARY KEY(node_id,sub_id));
         ''')
         # Safe additive migrations for databases created by earlier demo builds.
         cols={r['name'] for r in c.execute('PRAGMA table_info(accounts)')}
@@ -94,6 +99,7 @@ def init_db():
         if 'default_theme' not in cols: c.execute("ALTER TABLE accounts ADD COLUMN default_theme TEXT NOT NULL DEFAULT 'emerald'")
         subcols={r['name'] for r in c.execute('PRAGMA table_info(managed_subscriptions)')}
         if 'note' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN note TEXT DEFAULT ''")
+        if 'assigned_node_id' not in subcols: c.execute('ALTER TABLE managed_subscriptions ADD COLUMN assigned_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL')
         if 'subscription_theme' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN subscription_theme TEXT DEFAULT ''")
         incols={r['name'] for r in c.execute('PRAGMA table_info(inbounds)')}
         if 'config_json' not in incols: c.execute("ALTER TABLE inbounds ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
@@ -107,6 +113,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_subs_expiry ON managed_subscriptions(expiry);
         CREATE INDEX IF NOT EXISTS idx_subs_owner_id_id ON managed_subscriptions(owner_id, id DESC);
         CREATE INDEX IF NOT EXISTS idx_subs_username ON managed_subscriptions(username);
+        CREATE INDEX IF NOT EXISTS idx_subs_assigned_node ON managed_subscriptions(assigned_node_id, active);
         CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
         CREATE INDEX IF NOT EXISTS idx_nodes_created ON nodes(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_inbounds_node ON inbounds(node_id);
@@ -322,13 +329,10 @@ def build_share_link(protocol: str, host: str, port: int, name: str, cfg: dict) 
         return f"tuic://{auth}@{host}:{port}?{urlencode(q)}#{tag}"
     return None
 
-def fetch_enabled_proxy_inbounds():
+def fetch_enabled_proxy_inbounds(node_id=None):
     with db() as c:
-        rows = c.execute(
-            '''SELECT i.id, i.name, i.protocol, i.port, i.config_json, i.remark, n.host, n.name AS node_name, n.region
-               FROM inbounds i JOIN nodes n ON n.id = i.node_id
-               WHERE i.enabled = 1 ORDER BY i.id ASC'''
-        ).fetchall()
+        query='''SELECT i.id, i.name, i.protocol, i.port, i.config_json, i.remark, n.host, n.name AS node_name, n.region, n.id AS node_id FROM inbounds i JOIN nodes n ON n.id=i.node_id WHERE i.enabled=1'''
+        rows=c.execute(query + (' AND i.node_id=?' if node_id else '') + ' ORDER BY i.id ASC', (node_id,) if node_id else ()).fetchall()
     return [dict(r) for r in rows]
 
 def ensure_client_creds(sub: dict) -> dict:
@@ -358,7 +362,7 @@ def cfg_for_sub_user(inbound_cfg: dict, sub: dict) -> dict:
 def subscription_share_links(sub: dict | None = None, sub_username: str = '') -> list[str]:
     links = []
     username = (sub or {}).get('username') or sub_username or ''
-    for row in fetch_enabled_proxy_inbounds():
+    for row in fetch_enabled_proxy_inbounds((sub or {}).get('assigned_node_id')):
         if row['protocol'] not in PROXY_INBOUND_PROTOCOLS:
             continue
         cfg = load_inbound_cfg(row)
@@ -787,14 +791,35 @@ def delete_dns_profile(request: Request, profile_id: int):
     return RedirectResponse('/admin/dns', status_code=303)
 
 # --- clients and subscriptions -------------------------------------------
+def choose_least_loaded_node(c):
+    rows=c.execute("""SELECT n.id,n.status,n.cpu,n.ram,n.disk,
+        (SELECT COUNT(*) FROM managed_subscriptions s WHERE s.assigned_node_id=n.id AND s.active=1) AS users
+        FROM nodes n ORDER BY CASE WHEN n.status='online' THEN 0 ELSE 1 END,
+        (COALESCE(n.cpu,0)*0.35+COALESCE(n.ram,0)*0.35+COALESCE(n.disk,0)*0.10+
+         MIN(100,(SELECT COUNT(*) FROM managed_subscriptions s WHERE s.assigned_node_id=n.id AND s.active=1)*2.0)*0.20) ASC,
+        n.created_at ASC LIMIT 1""").fetchone()
+    return rows['id'] if rows else None
+
+def notify_telegram(message: str):
+    token=os.getenv('MULTITUNNEL_TELEGRAM_BOT_TOKEN','').strip()
+    chat_id=os.getenv('MULTITUNNEL_TELEGRAM_CHAT_ID','').strip()
+    if not token or not chat_id: return False
+    try:
+        import requests
+        response=requests.post(f'https://api.telegram.org/bot{token}/sendMessage',
+            json={'chat_id':chat_id,'text':message[:3900],'disable_web_page_preview':True},timeout=4)
+        return response.ok
+    except Exception: return False
+
 def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_theme=''):
     sid=secrets.token_urlsafe(12).replace('-','').replace('_','')
     client_uuid=str(uuidlib.uuid4())
     client_pass=secrets.token_urlsafe(16)
     with db() as c:
+        assigned_node=choose_least_loaded_node(c)
         c.execute(
-            'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-            (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass))
+            'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass,assigned_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass,assigned_node))
     return sid
 @app.post('/admin/subscriptions')
 def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form('')):
@@ -1137,7 +1162,8 @@ def desired_users(node_id: str, authorization: str | None = Header(default=None)
         # All currently servable subscriptions (shared multi-node catalogue model)
         rows = c.execute(
             '''SELECT sub_id, username, client_uuid, client_pass, quota_gb, used_gb, expiry, active
-               FROM managed_subscriptions WHERE active=1 ORDER BY id ASC'''
+               FROM managed_subscriptions WHERE active=1 AND (assigned_node_id IS NULL OR assigned_node_id=?) ORDER BY id ASC''',
+            (node_id,),
         ).fetchall()
         # Inbounds on this node drive which protocols the agent should inject users into
         inbounds = c.execute(
