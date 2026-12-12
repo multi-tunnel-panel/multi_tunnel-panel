@@ -91,6 +91,13 @@ def init_db():
           sub_id TEXT NOT NULL REFERENCES managed_subscriptions(sub_id) ON DELETE CASCADE,
           uplink_bytes INTEGER NOT NULL DEFAULT 0, downlink_bytes INTEGER NOT NULL DEFAULT 0,
           updated_at TEXT NOT NULL, PRIMARY KEY(node_id,sub_id));
+        CREATE TABLE IF NOT EXISTS subscription_devices(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sub_id TEXT NOT NULL REFERENCES managed_subscriptions(sub_id) ON DELETE CASCADE,
+          device_key TEXT UNIQUE NOT NULL, device_name TEXT NOT NULL,
+          client_uuid TEXT NOT NULL, client_pass TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_seen TEXT DEFAULT '');
+
         ''')
         # Safe additive migrations for databases created by earlier demo builds.
         cols={r['name'] for r in c.execute('PRAGMA table_info(accounts)')}
@@ -100,6 +107,7 @@ def init_db():
         subcols={r['name'] for r in c.execute('PRAGMA table_info(managed_subscriptions)')}
         if 'note' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN note TEXT DEFAULT ''")
         if 'assigned_node_id' not in subcols: c.execute('ALTER TABLE managed_subscriptions ADD COLUMN assigned_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL')
+        if 'max_devices' not in subcols: c.execute('ALTER TABLE managed_subscriptions ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 3')
         if 'subscription_theme' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN subscription_theme TEXT DEFAULT ''")
         incols={r['name'] for r in c.execute('PRAGMA table_info(inbounds)')}
         if 'config_json' not in incols: c.execute("ALTER TABLE inbounds ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
@@ -114,6 +122,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_subs_owner_id_id ON managed_subscriptions(owner_id, id DESC);
         CREATE INDEX IF NOT EXISTS idx_subs_username ON managed_subscriptions(username);
         CREATE INDEX IF NOT EXISTS idx_subs_assigned_node ON managed_subscriptions(assigned_node_id, active);
+        CREATE INDEX IF NOT EXISTS idx_devices_sub_active ON subscription_devices(sub_id, active);
         CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
         CREATE INDEX IF NOT EXISTS idx_nodes_created ON nodes(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_inbounds_node ON inbounds(node_id);
@@ -814,15 +823,18 @@ def notify_telegram(message: str):
         return response.ok
     except Exception: return False
 
-def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_theme=''):
+def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_theme='',max_devices=3):
     sid=secrets.token_urlsafe(12).replace('-','').replace('_','')
     client_uuid=str(uuidlib.uuid4())
     client_pass=secrets.token_urlsafe(16)
+    device_key=secrets.token_urlsafe(24)
     with db() as c:
         assigned_node=choose_least_loaded_node(c)
         c.execute(
-            'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass,assigned_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-            (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass,assigned_node))
+            'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass,assigned_node_id,max_devices) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass,assigned_node,max(1,min(20,int(max_devices)))))
+        c.execute('INSERT INTO subscription_devices(sub_id,device_key,device_name,client_uuid,client_pass,created_at) VALUES(?,?,?,?,?,?)',
+                  (sid,device_key,'دستگاه اول',client_uuid,client_pass,now()))
     notify_telegram(f'اشتراک جدید در Multi-Tunnel\\nکاربر: {username}\\nحجم: {quota} GB\\nانقضا: {expiry}\\nنود تخصیص‌یافته: {assigned_node or "تخصیص‌نیافته"}')
     return sid
 @app.post('/admin/subscriptions')
