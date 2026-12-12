@@ -12,6 +12,9 @@ APPLY=os.getenv('MULTITUNNEL_APPLY','0')=='1'
 CONFIG=Path(os.getenv('SINGBOX_CONFIG_PATH','/etc/sing-box/config.json'))
 BINARY=os.getenv('SINGBOX_BINARY','/usr/bin/sing-box')
 SERVICE=os.getenv('SINGBOX_SERVICE','sing-box')
+UNBOUND_CONFIG=Path(os.getenv('UNBOUND_CONFIG_PATH','/etc/unbound/unbound.conf.d/multitunnel-managed.conf'))
+UNBOUND_BINARY=os.getenv('UNBOUND_CHECKCONF','/usr/sbin/unbound-checkconf')
+UNBOUND_SERVICE=os.getenv('UNBOUND_SERVICE','unbound')
 WG_DIR=Path(os.getenv('WIREGUARD_CONFIG_DIR','/etc/wireguard'))
 OVPN_DIR=Path(os.getenv('OPENVPN_CLIENT_DIR','/etc/openvpn/client'))
 ALLOWED_SB={'direct','block','socks','http','shadowsocks','vless','vmess','trojan','hysteria2','tuic'}
@@ -194,6 +197,63 @@ def apply_openvpn(items):
             raise RuntimeError(f'OpenVPN service failed for {name}; previous file restored: {(start.stderr or start.stdout)[-600:]}')
         results.append({'driver':'openvpn','id':item['id'],'status':'started_config_written'})
     return results
+
+
+def apply_managed_dns(profiles):
+    """Render isolated Unbound forwarder instances with explicit source-IP ACLs."""
+    profiles = profiles or []
+    lines = [
+        "# Managed by Multi-Tunnel Node Agent. Do not edit by hand.",
+        "server:",
+        "    hide-identity: yes",
+        "    hide-version: yes",
+        "    harden-glue: yes",
+        "    harden-dnssec-stripped: yes",
+    ]
+    for profile in profiles:
+        pid = int(profile['id'])
+        listen_ip = str(ipaddress.ip_address(profile['listen_ip']))
+        port = int(profile['port'])
+        if not 1 <= port <= 65535:
+            raise ValueError(f"DNS profile {pid}: invalid port")
+        upstreams = profile.get('upstreams') or []
+        allowed = profile.get('allowed_cidrs') or []
+        if not upstreams or not allowed:
+            raise ValueError(f"DNS profile {pid}: upstreams and IP allowlist are required")
+        lines.append(f"    interface: {listen_ip}@{port}")
+        lines.append("    access-control: 0.0.0.0/0 refuse")
+        lines.append("    access-control: ::0/0 refuse")
+        for cidr in allowed:
+            network = ipaddress.ip_network(cidr, strict=False)
+            lines.append(f"    access-control: {network.with_prefixlen} allow")
+        lines.extend([
+            "    do-not-query-localhost: no",
+            "    qname-minimisation: yes",
+            "",
+            'forward-zone:',
+            '    name: "."',
+            '    forward-first: no',
+        ])
+        for upstream in upstreams:
+            ip = str(ipaddress.ip_address(upstream))
+            lines.append(f"    forward-addr: {ip}")
+        lines.append("")
+    UNBOUND_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if not profiles:
+        UNBOUND_CONFIG.unlink(missing_ok=True)
+    else:
+        write_private(UNBOUND_CONFIG, "\n".join(lines) + "\n")
+    if not APPLY:
+        return {'status': 'validated_only', 'profiles': len(profiles)}
+    if not Path(UNBOUND_BINARY).exists():
+        raise RuntimeError('unbound-checkconf is missing; install unbound before applying DNS profiles')
+    check = run([UNBOUND_BINARY], 20)
+    if check.returncode:
+        raise RuntimeError('Unbound config validation failed: ' + (check.stderr or check.stdout)[-1000:])
+    reload_result = run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
+    if reload_result.returncode:
+        raise RuntimeError('Unbound reload failed: ' + (reload_result.stderr or reload_result.stdout)[-1000:])
+    return {'status': 'applied', 'profiles': len(profiles)}
 
 def apply_all(items):
     # sing-box is only touched if there are sing-box or DNS entries.
@@ -403,6 +463,7 @@ def main():
         raise SystemExit('Set MULTITUNNEL_MASTER_URL, MULTITUNNEL_API_TOKEN and MULTITUNNEL_NODE_ID')
     last_out=''
     last_users=''
+    last_dns=''
     while True:
         try:
             try:
@@ -412,6 +473,7 @@ def main():
                 items=payload.get('outbounds',[])
                 users=payload.get('users',[])
                 inbounds=payload.get('inbounds',[])
+                dns_profiles=payload.get('dns_profiles',[])
             except Exception:
                 r=s.get(f'{MASTER}/api/nodes/{NODE_ID}/desired-outbounds',timeout=12)
                 r.raise_for_status()
@@ -422,9 +484,11 @@ def main():
                 up=ur.json()
                 users=up.get('users',[])
                 inbounds=up.get('inbounds',[])
+                dns_profiles=payload.get('dns_profiles',[])
 
             dig_out=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()
             dig_users=hashlib.sha256(json.dumps({'u':users,'i':inbounds},sort_keys=True).encode()).hexdigest()
+            dig_dns=hashlib.sha256(json.dumps(dns_profiles,sort_keys=True).encode()).hexdigest()
             result={}
             if dig_out!=last_out:
                 result['outbounds']=apply_all(items)
@@ -432,6 +496,9 @@ def main():
             if dig_users!=last_users:
                 result['users']=apply_users(inbounds, users)
                 last_users=dig_users
+            if dig_dns!=last_dns:
+                result['dns']=apply_managed_dns(dns_profiles)
+                last_dns=dig_dns
             if result:
                 print(json.dumps({'status':'synced','result':result,'user_count':len(users)},ensure_ascii=False),flush=True)
             try:
