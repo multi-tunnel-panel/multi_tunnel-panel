@@ -874,6 +874,7 @@ def choose_least_loaded_node(c):
     rows=c.execute("""SELECT n.id,n.status,n.cpu,n.ram,n.disk,
         (SELECT COUNT(*) FROM managed_subscriptions s WHERE s.assigned_node_id=n.id AND s.active=1) AS users
         FROM nodes n ORDER BY CASE WHEN n.status='online' THEN 0 ELSE 1 END,
+        CASE WHEN EXISTS (SELECT 1 FROM inbounds i WHERE i.node_id=n.id AND i.enabled=1 AND UPPER(i.protocol) IN ('VLESS','VMESS','TROJAN','SHADOWSOCKS','HYSTERIA2','TUIC')) THEN 0 ELSE 1 END,
         (COALESCE(n.cpu,0)*0.35+COALESCE(n.ram,0)*0.35+COALESCE(n.disk,0)*0.10+
          MIN(100,(SELECT COUNT(*) FROM managed_subscriptions s WHERE s.assigned_node_id=n.id AND s.active=1)*2.0)*0.20) ASC,
         n.created_at ASC LIMIT 1""").fetchone()
@@ -1365,6 +1366,7 @@ def node_traffic_report(payload:dict,authorization:str|None=Header(default=None)
     if not isinstance(samples,list) or len(samples)>5000:
         raise HTTPException(400,'Invalid traffic sample list')
     total_delta=0
+    alerts=[]
     with db() as c:
         if not c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone():
             raise HTTPException(404,'Unknown node')
@@ -1395,10 +1397,12 @@ def node_traffic_report(payload:dict,authorization:str|None=Header(default=None)
                 total_delta+=delta
                 quota=float(before['quota_gb'] or 0)
                 if quota>0 and previous<quota*0.8<=after:
-                    notify_telegram(f'هشدار مصرف ۸۰٪\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} از {quota:.2f} GB')
+                    alerts.append(f'هشدار مصرف ۸۰٪\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} از {quota:.2f} GB')
                 if quota>0 and previous<quota<=after:
-                    notify_telegram(f'حجم اشتراک تمام شد\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} GB\\nاشتراک از desired state حذف می‌شود.')
+                    alerts.append(f'حجم اشتراک تمام شد\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} GB\\nاشتراک از desired state حذف می‌شود.')
 
+    for message in alerts:
+        notify_telegram(message)
     return {'accepted':True,'node_id':node_id,'updated_users':len(samples),'delta_bytes':total_delta}
 
 @app.get('/api/nodes/{node_id}/desired-outbounds')
