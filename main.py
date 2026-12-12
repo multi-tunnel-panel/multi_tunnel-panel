@@ -363,6 +363,36 @@ def ensure_client_creds(sub: dict) -> dict:
     sub['client_pass'] = pw
     return sub
 
+def desired_user_records(sub_rows):
+    """Expand each subscription into its active per-device proxy credentials."""
+    ids=[str(dict(row).get('sub_id') or '') for row in sub_rows]
+    device_map={}
+    if ids:
+        with db() as c:
+            for start in range(0,len(ids),800):
+                chunk=ids[start:start+800]
+                marks=','.join('?' for _ in chunk)
+                rows=c.execute(f'SELECT sub_id,device_key,device_name,client_uuid,client_pass FROM subscription_devices WHERE active=1 AND sub_id IN ({marks})',chunk).fetchall()
+                for device in rows:
+                    device_map.setdefault(device['sub_id'],[]).append(dict(device))
+    result=[]
+    for row in sub_rows:
+        sub=dict(row)
+        ok,_=sub_is_servable(sub)
+        if not ok: continue
+        devices=device_map.get(sub['sub_id']) or []
+        if devices:
+            for device in devices:
+                result.append({'sub_id':sub['sub_id'],'username':sub['username'],
+                    'uuid':device['client_uuid'],'password':device['client_pass'],
+                    'email':sub['sub_id']+'::'+device['device_key'],
+                    'device_name':device['device_name']})
+        else:
+            sub=ensure_client_creds(sub)
+            result.append({'sub_id':sub['sub_id'],'username':sub['username'],
+                'uuid':sub['client_uuid'],'password':sub['client_pass'],'email':sub['sub_id']})
+    return result
+
 def cfg_for_sub_user(inbound_cfg: dict, sub: dict) -> dict:
     """Override inbound template credentials with per-subscription identity."""
     cfg = dict(inbound_cfg or {})
@@ -1279,19 +1309,7 @@ def desired_users(node_id: str, authorization: str | None = Header(default=None)
                WHERE node_id=? AND enabled=1 ORDER BY id ASC''',
             (node_id,),
         ).fetchall()
-    for row in rows:
-        r = dict(row)
-        ok, _ = sub_is_servable(r)
-        if not ok:
-            continue
-        r = ensure_client_creds(r)
-        users.append({
-            'sub_id': r['sub_id'],
-            'username': r['username'],
-            'uuid': r['client_uuid'],
-            'password': r['client_pass'],
-            'email': r['sub_id'],
-        })
+    users = desired_user_records(rows)
     ib = []
     for row in inbounds:
         d = dict(row)
@@ -1328,13 +1346,7 @@ def desired_state(node_id: str, authorization: str | None = Header(default=None)
         try: cfg=json.loads(r['config_json'])
         except Exception: continue
         outbounds.append({'id':r['id'],'name':r['name'],'type':r['type'],'config':cfg})
-    users=[]
-    for row in sub_rows:
-        r=dict(row)
-        ok,_=sub_is_servable(r)
-        if not ok: continue
-        r=ensure_client_creds(r)
-        users.append({'sub_id':r['sub_id'],'username':r['username'],'uuid':r['client_uuid'],'password':r['client_pass'],'email':r['sub_id']})
+    users=desired_user_records(sub_rows)
     inbounds=[]
     for row in ib_rows:
         d=dict(row)
