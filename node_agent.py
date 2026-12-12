@@ -508,13 +508,16 @@ def collect_xray_user_counters():
             if not match:
                 continue
             email,direction=match.groups()
-            sub_id=email.split('::',1)[0]
+            parts=email.split('::',1)
+            sub_id=parts[0]
+            device_key=parts[1] if len(parts)==2 else 'legacy'
+            key=(sub_id,device_key)
             try:
                 value=max(0,int(item.get('value',0)))
             except (TypeError,ValueError):
                 continue
-            totals.setdefault(sub_id,{'sub_id':sub_id,'uplink_bytes':0,'downlink_bytes':0})
-            totals[sub_id]['uplink_bytes' if direction=='uplink' else 'downlink_bytes'] += value
+            totals.setdefault(key,{'sub_id':sub_id,'device_key':device_key,'uplink_bytes':0,'downlink_bytes':0})
+            totals[key]['uplink_bytes' if direction=='uplink' else 'downlink_bytes'] += value
         return list(totals.values())
     except Exception as exc:
         print('xray stats warning:',str(exc)[:300],flush=True)
