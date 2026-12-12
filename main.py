@@ -7,7 +7,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
 from datetime import datetime, timezone, date, timedelta
 from urllib.parse import quote, urlencode
-import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress, html
+import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress, html, tempfile
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
