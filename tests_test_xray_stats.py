@@ -23,10 +23,10 @@ class XrayTrafficStatsTests(unittest.TestCase):
             return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
         ):
             result = node_agent.collect_xray_user_counters()
-        by_id = {x["sub_id"]: x for x in result}
-        self.assertEqual(by_id["sub_abc"]["uplink_bytes"], 4000)
-        self.assertEqual(by_id["sub_abc"]["downlink_bytes"], 2000)
-        self.assertEqual(by_id["sub_other"]["downlink_bytes"], 4000)
+        by_device = {(x["sub_id"], x["device_key"]): x for x in result}
+        self.assertEqual(by_device[("sub_abc", "phone")]["uplink_bytes"], 1000)
+        self.assertEqual(by_device[("sub_abc", "laptop")]["uplink_bytes"], 3000)
+        self.assertEqual(by_device[("sub_other", "tablet")]["downlink_bytes"], 4000)
 
     def test_client_records_keep_device_specific_xray_email(self):
         users = [{
