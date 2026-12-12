@@ -1,0 +1,21 @@
+# Secrets and runtime data
+.env
+.env.agent
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.bak
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local logs and editor files
+*.log
+.DS_Store
+.vscode/
+.idea/
