@@ -19,3 +19,8 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+# Runtime configuration and database files (never commit real instances)
+agent.env
+.env.agent
+multitunnel.db*
