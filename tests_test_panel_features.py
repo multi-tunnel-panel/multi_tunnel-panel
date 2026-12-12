@@ -65,16 +65,27 @@ class PanelFeatureTests(unittest.TestCase):
             (date.today() + timedelta(days=30)).isoformat(),
         )
         auth = "Bearer " + main.API_TOKEN
+        device_key = main.active_subscription_devices(sid)[0]["device_key"]
         main.node_traffic_report({
             "node_id": "node_test",
-            "users": [{"sub_id": sid, "uplink_bytes": 100, "downlink_bytes": 200}],
+            "users": [{"sub_id": sid, "device_key": device_key, "uplink_bytes": 100, "downlink_bytes": 200}],
         }, authorization=auth)
         main.node_traffic_report({
             "node_id": "node_test",
-            "users": [{"sub_id": sid, "uplink_bytes": 150, "downlink_bytes": 300}],
+            "users": [{"sub_id": sid, "device_key": device_key, "uplink_bytes": 150, "downlink_bytes": 300}],
+        }, authorization=auth)
+        # A second device has an independent counter baseline.
+        main.node_traffic_report({
+            "node_id": "node_test",
+            "users": [{"sub_id": sid, "device_key": "second-device", "uplink_bytes": 40, "downlink_bytes": 60}],
+        }, authorization=auth)
+        # Once the first device stops reporting, its old totals must not be re-counted.
+        main.node_traffic_report({
+            "node_id": "node_test",
+            "users": [{"sub_id": sid, "device_key": "second-device", "uplink_bytes": 50, "downlink_bytes": 80}],
         }, authorization=auth)
         sub = main.get_sub_row(sid)
-        expected = 450 / (1024 ** 3)
+        expected = 580 / (1024 ** 3)
         self.assertAlmostEqual(sub["used_gb"], expected, places=12)
 
 
