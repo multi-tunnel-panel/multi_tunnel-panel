@@ -435,7 +435,7 @@ def subscription_payload_clash(sub: dict | None = None, sub_username: str = '') 
     """Minimal Clash Meta proxy list from enabled inbounds (per-user credentials)."""
     proxies = []
     names = []
-    for row in fetch_enabled_proxy_inbounds():
+    for row in fetch_enabled_proxy_inbounds((sub or {}).get('assigned_node_id')):
         if row['protocol'] not in PROXY_INBOUND_PROTOCOLS:
             continue
         cfg = load_inbound_cfg(row)
