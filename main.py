@@ -190,6 +190,7 @@ def refresh_node_health():
     """Mark nodes offline when their heartbeat has gone stale."""
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat(timespec='seconds')
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         stale=[dict(x) for x in c.execute("SELECT id,name FROM nodes WHERE status='online' AND (last_seen='' OR last_seen<?)",(cutoff,)).fetchall()]
         c.execute("UPDATE nodes SET status='offline' WHERE status='online' AND (last_seen='' OR last_seen<?)", (cutoff,))
     for node in stale:
@@ -765,6 +766,7 @@ def create_outbound(request:Request,name:str=Form(...),kind:str=Form(...),node_i
     if len(name.strip())<2: raise HTTPException(400,'نام Outbound معتبر نیست')
     cfg=validate_outbound_config(kind,config_json)
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         if not c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone(): raise HTTPException(404,'نود پیدا نشد')
         c.execute('INSERT INTO outbounds(name,type,node_id,config_json,created_at) VALUES(?,?,?,?,?)',(name.strip()[:80],kind,node_id,json.dumps(cfg,ensure_ascii=False),now()))
     audit(a['username'],'outbound.create',f'{kind} · {name} · {node_id}'); return redirect_tab('outbounds')
@@ -935,6 +937,7 @@ def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_t
     client_pass=secrets.token_urlsafe(16)
     device_key=secrets.token_urlsafe(24)
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         assigned_node=choose_least_loaded_node(c)
         c.execute(
             'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass,assigned_node_id,max_devices) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -1038,6 +1041,7 @@ def _bulk_apply_subscriptions(account, sub_ids, action, reseller=False, days=30)
     if action=='extend': days=max(1,min(3650,int(days)))
     changed=0
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         for sid in ids:
             query='SELECT * FROM managed_subscriptions WHERE sub_id=?'
             args=[sid]
