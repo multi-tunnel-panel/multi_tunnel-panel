@@ -1183,7 +1183,7 @@ def render_subscription_page(request:Request, subscription_id:str, device_key:st
         raw=str(request.url_for('raw_subscription',subscription_id=subscription_id))
         clash_url=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/clash'
         link_sub=r
-    links=subscription_share_links(link_sub) if ok else []
+    links=subscription_share_links(link_sub) if ok and link_sub else []
     device_views=[{'name':d['device_name'],'url':str(request.base_url).rstrip('/')+f'/s/{subscription_id}/device/{d["device_key"]}',
                    'active':True,'last_seen':d.get('last_seen') or 'هنوز استفاده نشده',
                    'revoke_url':str(request.base_url).rstrip('/')+f'/s/{subscription_id}/device/{d["device_key"]}/revoke'} for d in devices]
