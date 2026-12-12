@@ -673,7 +673,7 @@ def _parse_dns_profile_inputs(listen_ip: str, port: int, upstreams_raw: str, all
     try:
         upstreams = json.loads(upstreams_raw)
     except Exception:
-        upstreams = [x.strip() for x in upstreams_raw.replace(',', '\\n').splitlines() if x.strip()]
+        upstreams = [x.strip() for x in upstreams_raw.replace(',', '\n').splitlines() if x.strip()]
     if not isinstance(upstreams, list) or not upstreams:
         raise HTTPException(400, 'حداقل یک DNS upstream وارد کنید')
     clean_upstreams = []
@@ -690,12 +690,15 @@ def _parse_dns_profile_inputs(listen_ip: str, port: int, upstreams_raw: str, all
             raise HTTPException(400, f'Upstream باید IP باشد: {value}')
         clean_upstreams.append(value)
     allowed = []
-    for item in allowed_raw.replace(',', '\\n').splitlines():
+    for item in allowed_raw.replace(',', '\n').splitlines():
         value = item.strip()
         if not value:
             continue
         try:
-            allowed.append(str(ipaddress.ip_network(value, strict=False)))
+            network = ipaddress.ip_network(value, strict=False)
+            if network.prefixlen == 0:
+                raise HTTPException(400, 'استفاده از CIDR عمومی /0 برای جلوگیری از Open Resolver مجاز نیست')
+            allowed.append(str(network))
         except ValueError:
             raise HTTPException(400, f'IP/CIDR مجاز نامعتبر است: {value}')
     if not allowed:
