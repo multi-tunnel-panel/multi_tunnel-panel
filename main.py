@@ -158,8 +158,15 @@ def expiry_passed(value):
     try: return date.fromisoformat(value[:10]) < date.today()
     except Exception: return False
 
+def refresh_node_health():
+    """Mark nodes offline when their heartbeat has gone stale."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat(timespec='seconds')
+    with db() as c:
+        c.execute("UPDATE nodes SET status='offline' WHERE status='online' AND (last_seen='' OR last_seen<?)", (cutoff,))
+
 def all_nodes(limit=None, offset=0):
     """List nodes newest-first. Without limit returns up to LIST_HARD_CAP (scale guard)."""
+    refresh_node_health()
     lim = LIST_HARD_CAP if limit is None else max(1, min(int(limit), LIST_HARD_CAP))
     off = max(0, int(offset))
     with db() as c:
@@ -1046,6 +1053,7 @@ def health(): return {'ok':True,'product':'Multi-Tunnel Panel','version':'1.1.0'
 @app.get('/api/overview')
 def api_overview(request:Request):
     require_account(request,'admin')
+    refresh_node_health()
     with db() as c:
         return {'nodes':c.execute('SELECT COUNT(*) FROM nodes').fetchone()[0],'online_nodes':c.execute("SELECT COUNT(*) FROM nodes WHERE status='online'").fetchone()[0], 'inbounds':c.execute('SELECT COUNT(*) FROM inbounds').fetchone()[0], 'outbounds':c.execute('SELECT COUNT(*) FROM outbounds').fetchone()[0], 'subscriptions':c.execute('SELECT COUNT(*) FROM managed_subscriptions').fetchone()[0]}
 @app.post('/api/nodes/heartbeat')
@@ -1053,10 +1061,15 @@ def node_heartbeat(payload:dict,authorization:str|None=Header(default=None)):
     token=(authorization or '').removeprefix('Bearer ')
     if not API_TOKEN or API_TOKEN.startswith('CHANGE-') or not secrets.compare_digest(token,API_TOKEN): raise HTTPException(401,'Node API token is not configured or invalid')
     node_id=str(payload.get('node_id',''))
+    try:
+        cpu=float(payload.get('cpu_percent',0)); ram=float(payload.get('memory_percent',0)); disk=float(payload.get('disk_percent',0))
+    except (TypeError, ValueError): raise HTTPException(400,'Invalid node metrics')
+    if any(not 0 <= value <= 100 for value in (cpu,ram,disk)):
+        raise HTTPException(400,'Node metrics must be percentages between 0 and 100')
     with db() as c:
         r=c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone()
         if not r: raise HTTPException(404,'Node must be registered by admin first')
-        c.execute('UPDATE nodes SET status=?,cpu=?,ram=?,disk=?,last_seen=? WHERE id=?',('online',float(payload.get('cpu_percent',0)),float(payload.get('memory_percent',0)),float(payload.get('disk_percent',0)),now(),node_id))
+        c.execute('UPDATE nodes SET status=?,cpu=?,ram=?,disk=?,last_seen=? WHERE id=?',('online',cpu,ram,disk,now(),node_id))
     return {'accepted':True,'node_id':node_id}
 def _require_node_token(authorization: str | None):
     token = (authorization or '').removeprefix('Bearer ')
