@@ -313,7 +313,7 @@ def _users_for_protocol(protocol, users):
             out.append(entry)
         elif p in ('TROJAN','HYSTERIA2','SHADOWSOCKS'):
             if not password: continue
-            entry={'name':name,'email':str(u.get('sub_id') or name),'password':password}
+            entry={'name':name,'email':str(u.get('email') or u.get('sub_id') or name),'password':password}
             if uuid: entry['uuid']=uuid
             out.append(entry)
     return out
