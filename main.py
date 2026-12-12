@@ -508,6 +508,28 @@ def get_sub_row(subscription_id: str):
         row = c.execute('SELECT * FROM managed_subscriptions WHERE sub_id=?', (subscription_id,)).fetchone()
     return dict(row) if row else None
 
+def get_device_sub_row(subscription_id: str, device_key: str):
+    sub=get_sub_row(subscription_id)
+    if not sub: return None
+    with db() as c:
+        device=c.execute('SELECT * FROM subscription_devices WHERE sub_id=? AND device_key=? AND active=1',
+                         (subscription_id,device_key)).fetchone()
+        if not device: return None
+        c.execute('UPDATE subscription_devices SET last_seen=? WHERE id=?',(now(),device['id']))
+    result=dict(sub)
+    result['client_uuid']=device['client_uuid']
+    result['client_pass']=device['client_pass']
+    result['device_key']=device['device_key']
+    result['device_name']=device['device_name']
+    return result
+
+def active_subscription_devices(subscription_id: str):
+    with db() as c:
+        return [dict(x) for x in c.execute(
+            'SELECT device_key,device_name,created_at,last_seen FROM subscription_devices WHERE sub_id=? AND active=1 ORDER BY id',
+            (subscription_id,)).fetchall()]
+
+
 def sub_is_servable(r: dict) -> tuple[bool, str]:
     if not r.get('active'):
         return False, 'اشتراک غیرفعال است'
@@ -868,10 +890,10 @@ def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_t
     notify_telegram(f'اشتراک جدید در Multi-Tunnel\\nکاربر: {username}\\nحجم: {quota} GB\\nانقضا: {expiry}\\nنود تخصیص‌یافته: {assigned_node or "تخصیص‌نیافته"}')
     return sid
 @app.post('/admin/subscriptions')
-def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form('')):
+def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form(''),max_devices:int=Form(3)):
     a=require_account(request,'admin'); username=username.strip(); plan=(plan or '').strip() or 'سفارشی'
-    if len(username)<3 or not 0<=quota_gb<=100000 or expiry_passed(expiry): raise HTTPException(400,'اطلاعات اشتراک معتبر نیست')
-    sid=make_subscription(a['id'],username,plan[:60],quota_gb,expiry,note,get_subscription_theme())
+    if len(username)<3 or not 0<=quota_gb<=100000 or expiry_passed(expiry) or not 1<=max_devices<=20: raise HTTPException(400,'اطلاعات اشتراک معتبر نیست')
+    sid=make_subscription(a['id'],username,plan[:60],quota_gb,expiry,note,get_subscription_theme(),max_devices)
     audit(a['username'],'subscription.create',f'{username} · {sid}'); return RedirectResponse('/#clients',status_code=303)
 @app.post('/reseller/subscriptions')
 def reseller_create_subscription(
@@ -882,18 +904,19 @@ def reseller_create_subscription(
     expiry: str = Form(...),
     note: str = Form(''),
     theme: str = Form(''),
+    max_devices: int = Form(3),
 ):
     """نماینده فقط می‌تواند اشتراک متعلق به خودش بسازد و قالب همان اشتراک را انتخاب کند."""
     a = require_account(request, 'reseller')
     username = username.strip()
     plan = (plan or '').strip() or 'سفارشی'
-    if len(username) < 3 or not 0 <= quota_gb <= 100000 or expiry_passed(expiry):
+    if len(username) < 3 or not 0 <= quota_gb <= 100000 or expiry_passed(expiry) or not 1 <= max_devices <= 20:
         raise HTTPException(400, 'اطلاعات اشتراک معتبر نیست')
     # قالب فقط برای کانفیگ‌هایی که خود نماینده می‌سازد؛ در صورت نبود/نامعتبر از قالب پیش‌فرض خودش
     chosen = (theme or '').strip()
     if chosen not in SUBSCRIPTION_THEMES:
         chosen = a.get('default_theme') if a.get('default_theme') in SUBSCRIPTION_THEMES else 'emerald'
-    sid = make_subscription(a['id'], username, plan[:60], quota_gb, expiry, note, chosen)
+    sid = make_subscription(a['id'], username, plan[:60], quota_gb, expiry, note, chosen, max_devices)
     audit(a['username'], 'subscription.create', f'{username} · {sid} · theme={chosen}')
     return RedirectResponse('/', status_code=303)
 
@@ -1125,25 +1148,79 @@ def reseller_subscription_preview(request:Request, theme:str=''):
     require_account(request,'reseller')
     return _preview_subscription_page(request, theme)
 
-@app.get('/s/{subscription_id}',response_class=HTMLResponse)
-def subscription_page(request:Request,subscription_id:str):
-    r = get_sub_row(subscription_id)
-    if not r: raise HTTPException(404,'اشتراک پیدا نشد')
+def render_subscription_page(request:Request, subscription_id:str, device_key:str|None=None):
+    r=get_device_sub_row(subscription_id,device_key) if device_key else get_sub_row(subscription_id)
+    if not r: raise HTTPException(404,'اشتراک یا دستگاه پیدا نشد')
     limit=float(r['quota_gb'] or 0)*1024**3; used=int(float(r['used_gb'] or 0)*1024**3)
-    ok, _reason = sub_is_servable(r)
+    ok,_reason=sub_is_servable(r)
     try: remaining=(date.fromisoformat(str(r['expiry'])[:10])-date.today()).days
     except Exception: remaining=None
     sub={'username':r['username'],'active':ok,'used_bytes':used,'limit_bytes':limit,'expiry':r['expiry'],'status':'فعال' if ok else 'غیرفعال'}
     percent=min(100,round((used/limit)*100)) if limit else 0
-    r = ensure_client_creds(r)
-    raw=str(request.url_for('raw_subscription',subscription_id=subscription_id))
-    clash_url = str(request.base_url).rstrip('/') + f'/sub/{subscription_id}/clash'
-    links = subscription_share_links(r) if ok else []
+    devices=active_subscription_devices(subscription_id)
+    if device_key:
+        raw=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/device/{device_key}'
+        clash_url=raw+'/clash'
+        link_sub=r
+    elif devices:
+        first=devices[0]
+        raw=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/device/{first["device_key"]}'
+        clash_url=raw+'/clash'
+        link_sub=get_device_sub_row(subscription_id,first['device_key'])
+    else:
+        raw=str(request.url_for('raw_subscription',subscription_id=subscription_id))
+        clash_url=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/clash'
+        link_sub=r
+    links=subscription_share_links(link_sub) if ok else []
+    device_views=[{'name':d['device_name'],'url':str(request.base_url).rstrip('/')+f'/s/{subscription_id}/device/{d["device_key"]}',
+                   'active':True,'last_seen':d.get('last_seen') or 'هنوز استفاده نشده'} for d in devices]
     return templates.TemplateResponse('subscription.html',{
         'request':request,'user':sub,'active':ok,'remaining_days':remaining,'traffic_percent':percent,
         'raw_sub_url':raw,'clash_sub_url':clash_url,'link_count':len(links),
         'format_bytes':format_bytes,
-        'subscription_theme':(r.get('subscription_theme') if r.get('subscription_theme') in SUBSCRIPTION_THEMES else get_subscription_theme())})
+        'subscription_theme':(r.get('subscription_theme') if r.get('subscription_theme') in SUBSCRIPTION_THEMES else get_subscription_theme()),
+        'devices':device_views,'device_count':len(devices),'max_devices':int(r.get('max_devices') or 3),
+        'current_device':r.get('device_name','') if device_key else ''})
+
+@app.get('/s/{subscription_id}',response_class=HTMLResponse)
+def subscription_page(request:Request,subscription_id:str):
+    return render_subscription_page(request,subscription_id)
+
+@app.get('/s/{subscription_id}/device/{device_key}',response_class=HTMLResponse)
+def subscription_device_page(request:Request,subscription_id:str,device_key:str):
+    return render_subscription_page(request,subscription_id,device_key)
+
+@app.post('/s/{subscription_id}/register-device')
+def register_subscription_device(request:Request,subscription_id:str,device_name:str=Form('دستگاه جدید')):
+    sub=get_sub_row(subscription_id)
+    if not sub: raise HTTPException(404,'اشتراک پیدا نشد')
+    ok,reason=sub_is_servable(sub)
+    if not ok: raise HTTPException(410,reason)
+    name=(device_name or 'دستگاه جدید').strip()[:60] or 'دستگاه جدید'
+    with db() as c:
+        rows=c.execute('SELECT device_key FROM subscription_devices WHERE sub_id=? AND active=1',(subscription_id,)).fetchall()
+        maximum=max(1,min(20,int(sub.get('max_devices') or 3)))
+        if len(rows)>=maximum: raise HTTPException(409,f'ظرفیت دستگاه پر است؛ حداکثر {maximum} دستگاه')
+        if not rows:
+            uid=sub.get('client_uuid') or str(uuidlib.uuid4())
+            password=sub.get('client_pass') or secrets.token_urlsafe(16)
+        else:
+            uid=str(uuidlib.uuid4()); password=secrets.token_urlsafe(20)
+        key=secrets.token_urlsafe(24)
+        c.execute('INSERT INTO subscription_devices(sub_id,device_key,device_name,client_uuid,client_pass,created_at) VALUES(?,?,?,?,?,?)',
+                  (subscription_id,key,name,uid,password,now()))
+    audit('subscription-link','device.register',f'{sub["username"]} · {name}')
+    return RedirectResponse(f'/s/{subscription_id}/device/{key}',status_code=303)
+
+@app.post('/s/{subscription_id}/device/{device_key}/revoke')
+def revoke_subscription_device(subscription_id:str,device_key:str):
+    with db() as c:
+        row=c.execute('SELECT device_name FROM subscription_devices WHERE sub_id=? AND device_key=? AND active=1',
+                      (subscription_id,device_key)).fetchone()
+        if not row: raise HTTPException(404,'دستگاه پیدا نشد')
+        c.execute('UPDATE subscription_devices SET active=0 WHERE sub_id=? AND device_key=?',(subscription_id,device_key))
+    audit('subscription-link','device.revoke',f'{subscription_id} · {row["device_name"]}')
+    return RedirectResponse(f'/s/{subscription_id}',status_code=303)
 
 @app.get('/sub/{subscription_id}',response_class=PlainTextResponse,name='raw_subscription')
 def raw_subscription(subscription_id:str, format: str = Query('base64')):
