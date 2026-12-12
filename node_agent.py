@@ -3,6 +3,7 @@
 import os, time, json, shutil, subprocess, hashlib, re, ipaddress, tempfile
 from pathlib import Path
 import requests
+import psutil
 
 MASTER=os.getenv('MULTITUNNEL_MASTER_URL','').rstrip('/')
 TOKEN=os.getenv('MULTITUNNEL_API_TOKEN','')
@@ -458,6 +459,17 @@ def apply_users(inbounds, users):
         result['singbox']=apply_singbox_users(inbounds, users)
     return result
 
+def collect_metrics():
+    """Return real host utilization percentages for the Master heartbeat."""
+    vm = psutil.virtual_memory()
+    disk_path = '/'
+    du = psutil.disk_usage(disk_path)
+    return {
+        'cpu_percent': float(psutil.cpu_percent(interval=0.2)),
+        'memory_percent': float(vm.percent),
+        'disk_percent': float(du.percent),
+    }
+
 def main():
     if not MASTER or not TOKEN or not NODE_ID:
         raise SystemExit('Set MULTITUNNEL_MASTER_URL, MULTITUNNEL_API_TOKEN and MULTITUNNEL_NODE_ID')
@@ -502,7 +514,7 @@ def main():
             if result:
                 print(json.dumps({'status':'synced','result':result,'user_count':len(users)},ensure_ascii=False),flush=True)
             try:
-                s.post(f'{MASTER}/api/nodes/heartbeat',json={'node_id':NODE_ID,'cpu_percent':0,'memory_percent':0,'disk_percent':0},timeout=8)
+                s.post(f'{MASTER}/api/nodes/heartbeat',json={'node_id':NODE_ID,**collect_metrics()},timeout=8)
             except Exception:
                 pass
         except Exception as e:
