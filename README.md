@@ -139,6 +139,20 @@ Allowed:
     "tag": "api",
     "services": ["StatsService"]
   },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 10085,
+      "protocol": "dokodemo-door",
+      "settings": {"address": "127.0.0.1"},
+      "tag": "api"
+    }
+  ],
+  "routing": {
+    "rules": [
+      {"type": "field", "inboundTag": ["api"], "outboundTag": "api"}
+    ]
+  },
   "policy": {
     "levels": {
       "0": {
