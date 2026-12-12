@@ -1226,6 +1226,7 @@ def revoke_subscription_device(subscription_id:str,device_key:str):
 def raw_subscription(subscription_id:str, format: str = Query('base64')):
     r = get_sub_row(subscription_id)
     if not r: raise HTTPException(404,'اشتراک پیدا نشد')
+    if active_subscription_devices(subscription_id): raise HTTPException(403,'برای دریافت اشتراک از لینک اختصاصی دستگاه استفاده کنید')
     ok, reason = sub_is_servable(r)
     if not ok: raise HTTPException(410, reason)
     r = ensure_client_creds(r)
@@ -1238,10 +1239,32 @@ def raw_subscription(subscription_id:str, format: str = Query('base64')):
     # default: base64 list of share links (v2rayN / many clients)
     return PlainTextResponse(subscription_payload_base64(r), media_type='text/plain; charset=utf-8')
 
+@app.get('/sub/{subscription_id}/device/{device_key}',response_class=PlainTextResponse)
+def raw_device_subscription(subscription_id:str,device_key:str,format:str=Query('base64')):
+    r=get_device_sub_row(subscription_id,device_key)
+    if not r: raise HTTPException(404,'دستگاه پیدا نشد یا لغو شده است')
+    ok,reason=sub_is_servable(r)
+    if not ok: raise HTTPException(410,reason)
+    fmt=(format or 'base64').lower()
+    if fmt in ('plain','text','raw'):
+        return PlainTextResponse(subscription_payload_text(r),media_type='text/plain; charset=utf-8')
+    if fmt=='clash':
+        return PlainTextResponse(subscription_payload_clash(r),media_type='text/yaml; charset=utf-8')
+    return PlainTextResponse(subscription_payload_base64(r),media_type='text/plain; charset=utf-8')
+
+@app.get('/sub/{subscription_id}/device/{device_key}/clash',response_class=PlainTextResponse)
+def clash_device_subscription(subscription_id:str,device_key:str):
+    r=get_device_sub_row(subscription_id,device_key)
+    if not r: raise HTTPException(404,'دستگاه پیدا نشد یا لغو شده است')
+    ok,reason=sub_is_servable(r)
+    if not ok: raise HTTPException(410,reason)
+    return PlainTextResponse(subscription_payload_clash(r),media_type='text/yaml; charset=utf-8')
+
 @app.get('/sub/{subscription_id}/clash', response_class=PlainTextResponse)
 def clash_subscription(subscription_id: str):
     r = get_sub_row(subscription_id)
     if not r: raise HTTPException(404, 'اشتراک پیدا نشد')
+    if active_subscription_devices(subscription_id): raise HTTPException(403,'برای دریافت اشتراک از لینک اختصاصی دستگاه استفاده کنید')
     ok, reason = sub_is_servable(r)
     if not ok: raise HTTPException(410, reason)
     r = ensure_client_creds(r)
