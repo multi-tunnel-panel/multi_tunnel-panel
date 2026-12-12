@@ -6,7 +6,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
 from datetime import datetime, timezone, date, timedelta
 from urllib.parse import quote, urlencode
-import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress
+import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress, html
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
@@ -703,7 +703,32 @@ def dns_management_page(request: Request):
             'SELECT d.*,n.name AS node_name FROM dns_profiles d JOIN nodes n ON n.id=d.node_id ORDER BY d.id DESC'
         ).fetchall()]
         nodes = [dict(x) for x in c.execute('SELECT id,name FROM nodes ORDER BY name').fetchall()]
-    return templates.TemplateResponse('dns.html', {'request': request, 'profiles': profiles, 'nodes': nodes})
+    node_options = ''.join(f'<option value="{html.escape(n["id"], quote=True)}">{html.escape(n["name"])}</option>' for n in nodes)
+    rows = ''.join(
+        '<tr><td>' + html.escape(p['name']) + '</td><td>' + html.escape(p['node_name']) +
+        '</td><td>' + html.escape(p['listen_ip']) + ':' + str(p['port']) +
+        '</td><td><code>' + html.escape(', '.join(json.loads(p['allowed_cidrs_json']))) +
+        '</code></td><td>' + ('فعال' if p['enabled'] else 'غیرفعال') +
+        '</td><td><form method="post" action="/admin/dns/' + str(p['id']) + '/toggle"><button>تغییر وضعیت</button></form> ' +
+        '<form method="post" action="/admin/dns/' + str(p['id']) + '/delete"><button>حذف</button></form></td></tr>'
+        for p in profiles
+    ) or '<tr><td colspan="6">هنوز DNS تعریف نشده است.</td></tr>'
+    return HTMLResponse('''<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+    <title>DNS مدیریت‌شده | Multi-Tunnel</title><style>body{font-family:Tahoma,Arial;background:#101522;color:#edf2f7;margin:32px}
+    main{max-width:1000px;margin:auto}section{background:#1b2435;padding:22px;border-radius:14px;margin:18px 0}
+    input,select,textarea,button{box-sizing:border-box;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #46536b;background:#101827;color:white;width:100%}
+    button{cursor:pointer;background:#167c67}table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #39465b;text-align:right}
+    code{direction:ltr;display:inline-block}small{color:#bdc8d8}</style><main><h1>مدیریت DNS</h1>
+    <p><a href="/">بازگشت به داشبورد</a></p><section><h2>ساخت DNS Forwarder</h2>
+    <form method="post" action="/admin/dns"><label>نام سرویس</label><input name="name" required minlength="2">
+    <label>نود</label><select name="node_id" required>''' + node_options + '''</select>
+    <label>آدرس Listen IP</label><input name="listen_ip" value="0.0.0.0" required>
+    <label>پورت</label><input name="port" type="number" min="1" max="65535" value="5353" required>
+    <label>Upstream DNS (هر IP در یک خط)</label><textarea name="upstreams" rows="3" placeholder="1.1.1.1&#10;8.8.8.8" required></textarea>
+    <label>IP یا CIDRهای مجاز (هرکدام در یک خط)</label><textarea name="allowed_cidrs" rows="4" placeholder="203.0.113.10/32&#10;2001:db8::/64" required></textarea>
+    <small>دسترسی پیش‌فرض مسدود است؛ فقط IP/CIDRهای بالا اجازه Query دارند. برای هر نود فعلاً یک پروفایل DNS تعریف می‌شود.</small>
+    <button type="submit">ذخیره DNS</button></form></section><section><h2>DNSهای تعریف‌شده</h2>
+    <table><thead><tr><th>نام</th><th>نود</th><th>Listen</th><th>IPهای مجاز</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody>''' + rows + '''</tbody></table></section></main></html>''')
 
 @app.post('/admin/dns')
 def create_dns_profile(
@@ -718,6 +743,8 @@ def create_dns_profile(
     with db() as c:
         if not c.execute('SELECT id FROM nodes WHERE id=?', (node_id,)).fetchone():
             raise HTTPException(404, 'نود پیدا نشد')
+        if c.execute('SELECT id FROM dns_profiles WHERE node_id=?', (node_id,)).fetchone():
+            raise HTTPException(409, 'برای هر نود فقط یک DNS profile تعریف کنید تا ACLها با هم تداخل نداشته باشند')
         c.execute('''INSERT INTO dns_profiles(name,node_id,listen_ip,port,upstreams_json,allowed_cidrs_json,created_at)
                      VALUES(?,?,?,?,?,?,?)''',
                   (name.strip()[:80], node_id, bind_ip, dns_port, json.dumps(servers), json.dumps(cidrs), now()))
