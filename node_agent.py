@@ -201,7 +201,7 @@ def apply_openvpn(items):
 
 
 def apply_managed_dns(profiles):
-    """Render isolated Unbound forwarder instances with explicit source-IP ACLs."""
+    """Render and safely apply an Unbound forwarder with explicit source-IP ACLs."""
     profiles = profiles or []
     lines = [
         "# Managed by Multi-Tunnel Node Agent. Do not edit by hand.",
@@ -223,9 +223,11 @@ def apply_managed_dns(profiles):
             raise ValueError(f"DNS profile {pid}: upstreams and IP allowlist are required")
         lines.append(f"    interface: {listen_ip}@{port}")
         lines.append("    access-control: 0.0.0.0/0 refuse")
-        lines.append("    access-control: ::0/0 refuse")
+        lines.append("    access-control: ::/0 refuse")
         for cidr in allowed:
             network = ipaddress.ip_network(cidr, strict=False)
+            if network.prefixlen == 0:
+                raise ValueError("DNS allowlist cannot contain a public /0 network")
             lines.append(f"    access-control: {network.with_prefixlen} allow")
         lines.extend([
             "    do-not-query-localhost: no",
@@ -239,22 +241,48 @@ def apply_managed_dns(profiles):
             ip = str(ipaddress.ip_address(upstream))
             lines.append(f"    forward-addr: {ip}")
         lines.append("")
+    content = "\\n".join(lines) + "\\n" if profiles else ""
     UNBOUND_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    if not profiles:
-        UNBOUND_CONFIG.unlink(missing_ok=True)
-    else:
-        write_private(UNBOUND_CONFIG, "\n".join(lines) + "\n")
-    if not APPLY:
-        return {'status': 'validated_only', 'profiles': len(profiles)}
     if not Path(UNBOUND_BINARY).exists():
-        raise RuntimeError('unbound-checkconf is missing; install unbound before applying DNS profiles')
-    check = run([UNBOUND_BINARY], 20)
-    if check.returncode:
-        raise RuntimeError('Unbound config validation failed: ' + (check.stderr or check.stdout)[-1000:])
-    reload_result = run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
-    if reload_result.returncode:
-        raise RuntimeError('Unbound reload failed: ' + (reload_result.stderr or reload_result.stdout)[-1000:])
-    return {'status': 'applied', 'profiles': len(profiles)}
+        if APPLY:
+            raise RuntimeError('unbound-checkconf is missing; install unbound before applying DNS profiles')
+        return {'status': 'waiting_for_unbound', 'profiles': len(profiles)}
+    temp = UNBOUND_CONFIG.with_name(UNBOUND_CONFIG.name + '.candidate')
+    backup = UNBOUND_CONFIG.with_name(UNBOUND_CONFIG.name + '.bak')
+    try:
+        if profiles:
+            write_private(temp, content)
+            check_candidate = run([UNBOUND_BINARY, str(temp)], 20)
+            if check_candidate.returncode:
+                raise RuntimeError('Unbound candidate validation failed: ' + (check_candidate.stderr or check_candidate.stdout)[-1000:])
+        if not APPLY:
+            return {'status': 'validated_only', 'profiles': len(profiles)}
+        had_old = UNBOUND_CONFIG.exists()
+        if had_old:
+            shutil.copy2(UNBOUND_CONFIG, backup)
+        if profiles:
+            Path(temp).replace(UNBOUND_CONFIG)
+        else:
+            UNBOUND_CONFIG.unlink(missing_ok=True)
+        check = run([UNBOUND_BINARY], 20)
+        if check.returncode:
+            if had_old and backup.exists():
+                shutil.copy2(backup, UNBOUND_CONFIG)
+            elif not had_old:
+                UNBOUND_CONFIG.unlink(missing_ok=True)
+            raise RuntimeError('Unbound config validation failed; previous file restored: ' + (check.stderr or check.stdout)[-1000:])
+        reload_result = run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
+        if reload_result.returncode:
+            if had_old and backup.exists():
+                shutil.copy2(backup, UNBOUND_CONFIG)
+            elif not had_old:
+                UNBOUND_CONFIG.unlink(missing_ok=True)
+            run(['/usr/bin/systemctl', 'reload-or-restart', UNBOUND_SERVICE], 35)
+            raise RuntimeError('Unbound reload failed; previous configuration restored')
+        return {'status': 'applied', 'profiles': len(profiles)}
+    finally:
+        temp.unlink(missing_ok=True)
+
 
 def apply_all(items):
     # sing-box is only touched if there are sing-box or DNS entries.
