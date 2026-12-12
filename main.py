@@ -7,7 +7,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from pathlib import Path
 from datetime import datetime, timezone, date, timedelta
 from urllib.parse import quote, urlencode
-import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress, html, tempfile
+import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib, ipaddress, html, tempfile, asyncio
 from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent
@@ -194,6 +194,33 @@ def refresh_node_health():
         c.execute("UPDATE nodes SET status='offline' WHERE status='online' AND (last_seen='' OR last_seen<?)", (cutoff,))
     for node in stale:
         notify_telegram(f'هشدار Multi-Tunnel: نود {node["name"]} ({node["id"]}) آفلاین شد.')
+
+async def _node_health_monitor():
+    interval=max(15,int(os.getenv('MULTITUNNEL_HEALTH_CHECK_SECONDS','20')))
+    while True:
+        try:
+            await asyncio.to_thread(refresh_node_health)
+        except Exception:
+            pass
+        await asyncio.sleep(interval)
+
+_health_monitor_task=None
+
+@app.on_event('startup')
+async def start_node_health_monitor():
+    global _health_monitor_task
+    _health_monitor_task=asyncio.create_task(_node_health_monitor())
+
+@app.on_event('shutdown')
+async def stop_node_health_monitor():
+    global _health_monitor_task
+    if _health_monitor_task:
+        _health_monitor_task.cancel()
+        try:
+            await _health_monitor_task
+        except asyncio.CancelledError:
+            pass
+        _health_monitor_task=None
 
 def all_nodes(limit=None, offset=0):
     """List nodes newest-first. Without limit returns up to LIST_HARD_CAP (scale guard)."""
