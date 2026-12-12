@@ -15,6 +15,9 @@
 - قالب‌های متنوع و قابل انتخاب برای صفحه عمومی اشتراک
 - نمایش QR Code و لینک‌های سازگار با Clash
 - مدیریت Outboundهای WireGuard و OpenVPN Client و تنظیمات DNS و Outboundهای sing-box از طریق Node Agent
+- DNS Forwarder مدیریت‌شده روی هر نود با Unbound، انتخاب upstream، پورت و IP شنونده
+- محدودسازی درخواست DNS با allowlist دقیق IPv4/IPv6 و CIDR؛ شبکه عمومی `/0` رد می‌شود تا DNS عمومی ناخواسته ایجاد نشود
+- گزارش واقعی CPU/RAM/Disk نودها از طریق Agent و تشخیص آفلاین‌شدن نود در صورت قطع heartbeat
 - همگام‌سازی کاربران و وضعیت مورد انتظار بین پنل و نودها
 - صفحه‌بندی و بهینه‌سازی پایگاه داده SQLite برای مدیریت تعداد زیاد رکوردها
 
@@ -75,7 +78,7 @@ http://SERVER-IP:8000
 
 ```bash
 sudo apt update
-sudo apt install -y python3 python3-venv wireguard-tools openvpn
+sudo apt install -y python3 python3-venv wireguard-tools openvpn unbound
 ```
 
 در صورت استفاده از قابلیت‌های sing-box، آن را مطابق راهنمای رسمی و متناسب با سیستم‌عامل نود نصب کنید.
@@ -88,6 +91,8 @@ source .venv/bin/activate
 pip install -r agent-requirements.txt
 cp agent.env.example .env.agent
 ```
+
+برای فعال‌کردن DNS مدیریت‌شده، بسته `unbound` باید روی نود نصب و سرویس آن فعال باشد. در پنل از بخش «DNS و محدودیت IP» یک پروفایل بسازید، IP شنونده، پورت (پیش‌فرض 5353)، upstreamهای IP و CIDRهای مجاز را وارد کنید. فقط IPهای داخل allowlist اجازه Query دارند. دسترسی شبکه/فایروال به همان پورت را نیز به همین IPها محدود کنید؛ ACL نرم‌افزاری جایگزین فایروال نیست.
 
 در فایل `.env.agent` آدرس Master، توکن API و شناسه نود را وارد کنید. مقدار `MULTITUNNEL_API_TOKEN` باید با توکن تنظیم‌شده در Master یکسان باشد.
 
