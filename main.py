@@ -474,6 +474,16 @@ def subscription_payload_clash(sub: dict | None = None, sub_username: str = '') 
                 'cipher': cfg.get('method', 'chacha20-ietf-poly1305'),
                 'password': cfg.get('password'), 'udp': True,
             }
+        elif p == 'HYSTERIA2':
+            item = {'name':name,'type':'hysteria2','server':host,'port':port,
+                    'password':cfg.get('password'),'sni':cfg.get('sni',''),'udp':True}
+            if cfg.get('obfs'):
+                item['obfs']={'type':'salamander','password':cfg.get('obfs')}
+        elif p == 'TUIC':
+            item = {'name':name,'type':'tuic','server':host,'port':port,
+                    'uuid':cfg.get('uuid'),'password':cfg.get('password'),
+                    'congestion-controller':cfg.get('congestion_control','bbr'),
+                    'udp':True,'sni':cfg.get('sni','')}
         if item:
             proxies.append(item)
             names.append(name)
