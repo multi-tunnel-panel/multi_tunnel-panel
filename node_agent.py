@@ -308,7 +308,7 @@ def _users_for_protocol(protocol, users):
         name=str(u.get('username') or u.get('sub_id') or 'user')[:64]
         if p in ('VLESS','VMESS','TUIC'):
             if not uuid: continue
-            entry={'name':name,'email':str(u.get('sub_id') or name),'uuid':uuid}
+            entry={'name':name,'email':str(u.get('email') or u.get('sub_id') or name),'uuid':uuid}
             if password: entry['password']=password
             out.append(entry)
         elif p in ('TROJAN','HYSTERIA2','SHADOWSOCKS'):
