@@ -1385,9 +1385,10 @@ def node_heartbeat(payload:dict,authorization:str|None=Header(default=None)):
     if any(not 0 <= value <= 100 for value in (cpu,ram,disk)):
         raise HTTPException(400,'Node metrics must be percentages between 0 and 100')
     with db() as c:
-        r=c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone()
+        r=c.execute('SELECT id,name,status FROM nodes WHERE id=?',(node_id,)).fetchone()
         if not r: raise HTTPException(404,'Node must be registered by admin first')
         c.execute('UPDATE nodes SET status=?,cpu=?,ram=?,disk=?,last_seen=? WHERE id=?',('online',cpu,ram,disk,now(),node_id))
+    if r['status']!='online': notify_telegram(f'نود آنلاین شد: {r["name"]} ({node_id})')
     return {'accepted':True,'node_id':node_id}
 def _require_node_token(authorization: str | None):
     token = (authorization or '').removeprefix('Bearer ')
