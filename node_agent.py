@@ -442,7 +442,7 @@ def merge_xray_users(existing, inbounds, users):
             settings['clients']=[{'id':u['uuid'],'email':u.get('email',u['name']),'level':0} for u in ulist]
             inbound['settings']=settings
         elif protocol=='trojan':
-            settings['clients']=[{'password':u['password'],'email':u['name']} for u in ulist]
+            settings['clients']=[{'password':u['password'],'email':u.get('email',u['name'])} for u in ulist]
             inbound['settings']=settings
         elif protocol=='shadowsocks':
             if ulist:
@@ -501,81 +501,15 @@ def collect_xray_user_counters():
         totals={}
         for item in payload.get('stat',[]):
             name=str(item.get('name',''))
-            match=re.match(r'^user>>>(.+?)>>>traffic>>>(uplink|downlink)
-    """Return real host utilization percentages for the Master heartbeat."""
-    vm = psutil.virtual_memory()
-    disk_path = '/'
-    du = psutil.disk_usage(disk_path)
-    return {
-        'cpu_percent': float(psutil.cpu_percent(interval=0.2)),
-        'memory_percent': float(vm.percent),
-        'disk_percent': float(du.percent),
-    }
-
-def main():
-    if not MASTER or not TOKEN or not NODE_ID:
-        raise SystemExit('Set MULTITUNNEL_MASTER_URL, MULTITUNNEL_API_TOKEN and MULTITUNNEL_NODE_ID')
-    last_out=''
-    last_users=''
-    last_dns=''
-    while True:
-        try:
-            try:
-                r=s.get(f'{MASTER}/api/nodes/{NODE_ID}/desired-state',timeout=15)
-                r.raise_for_status()
-                payload=r.json()
-                items=payload.get('outbounds',[])
-                users=payload.get('users',[])
-                inbounds=payload.get('inbounds',[])
-                dns_profiles=payload.get('dns_profiles',[])
-            except Exception:
-                r=s.get(f'{MASTER}/api/nodes/{NODE_ID}/desired-outbounds',timeout=12)
-                r.raise_for_status()
-                payload=r.json()
-                items=payload.get('outbounds',[])
-                ur=s.get(f'{MASTER}/api/nodes/{NODE_ID}/desired-users',timeout=12)
-                ur.raise_for_status()
-                up=ur.json()
-                users=up.get('users',[])
-                inbounds=up.get('inbounds',[])
-                dns_profiles=payload.get('dns_profiles',[])
-
-            dig_out=hashlib.sha256(json.dumps(items,sort_keys=True).encode()).hexdigest()
-            dig_users=hashlib.sha256(json.dumps({'u':users,'i':inbounds},sort_keys=True).encode()).hexdigest()
-            dig_dns=hashlib.sha256(json.dumps(dns_profiles,sort_keys=True).encode()).hexdigest()
-            result={}
-            if dig_out!=last_out:
-                result['outbounds']=apply_all(items)
-                last_out=dig_out
-            if dig_users!=last_users:
-                result['users']=apply_users(inbounds, users)
-                last_users=dig_users
-            if dig_dns!=last_dns:
-                result['dns']=apply_managed_dns(dns_profiles)
-                last_dns=dig_dns
-            if result:
-                print(json.dumps({'status':'synced','result':result,'user_count':len(users)},ensure_ascii=False),flush=True)
-            try:
-                s.post(f'{MASTER}/api/nodes/heartbeat',json={'node_id':NODE_ID,**collect_metrics()},timeout=8)
-            except Exception:
-                pass
-            if XRAY_STATS_ENABLED:
-                counters=collect_xray_user_counters()
-                if counters:
-                    try: s.post(f'{MASTER}/api/nodes/traffic',json={'node_id':NODE_ID,'users':counters},timeout=10)
-                    except Exception as exc: print('traffic report warning:',str(exc)[:250],flush=True)
-        except Exception as e:
-            print('sync error:',str(e)[:700],flush=True)
-        time.sleep(INTERVAL)
-
-if __name__=='__main__':
-    main()
-,name)
+            match=re.match(r'^user>>>(.+?)>>>traffic>>>(uplink|downlink)$',name)
             if not match:
                 continue
-            sub_id,direction=match.groups()
-            try: value=max(0,int(item.get('value',0)))
-            except (TypeError,ValueError): continue
+            email,direction=match.groups()
+            sub_id=email.split('::',1)[0]
+            try:
+                value=max(0,int(item.get('value',0)))
+            except (TypeError,ValueError):
+                continue
             totals.setdefault(sub_id,{'sub_id':sub_id,'uplink_bytes':0,'downlink_bytes':0})
             totals[sub_id]['uplink_bytes' if direction=='uplink' else 'downlink_bytes'] += value
         return list(totals.values())
