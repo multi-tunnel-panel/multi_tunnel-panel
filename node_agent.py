@@ -20,7 +20,7 @@ WG_DIR=Path(os.getenv('WIREGUARD_CONFIG_DIR','/etc/wireguard'))
 OVPN_DIR=Path(os.getenv('OPENVPN_CLIENT_DIR','/etc/openvpn/client'))
 ALLOWED_SB={'direct','block','socks','http','shadowsocks','vless','vmess','trojan','hysteria2','tuic'}
 
-s=requests.Session(); s.headers.update({'Authorization':'Bearer '+TOKEN,'User-Agent':'MultiTunnel-NodeAgent/1.1'})
+s=requests.Session(); s.headers.update({'Authorization':'Bearer '+TOKEN,'User-Agent':'MultiTunnel-NodeAgent/1.2'})
 
 def run(argv, timeout=30):
     return subprocess.run(argv,capture_output=True,text=True,timeout=timeout)
