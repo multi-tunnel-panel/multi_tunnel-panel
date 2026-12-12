@@ -932,7 +932,6 @@ def _bulk_apply_subscriptions(account, sub_ids, action, reseller=False, days=30)
                 c.execute('UPDATE managed_subscriptions SET active=? WHERE sub_id=?',(active,sid))
             elif action=='reset_traffic':
                 c.execute('UPDATE managed_subscriptions SET used_gb=0 WHERE sub_id=?',(sid,))
-                c.execute('DELETE FROM node_user_counters WHERE sub_id=?',(sid,))
             elif action=='delete':
                 c.execute('DELETE FROM managed_subscriptions WHERE sub_id=?',(sid,))
             elif action=='extend':
@@ -1222,8 +1221,18 @@ def node_traffic_report(payload:dict,authorization:str|None=Header(default=None)
                          uplink_bytes=excluded.uplink_bytes,downlink_bytes=excluded.downlink_bytes,updated_at=excluded.updated_at''',
                       (node_id,sub_id,up,down,now()))
             if delta:
-                c.execute('UPDATE managed_subscriptions SET used_gb=used_gb+? WHERE sub_id=?',(delta/(1024**3),sub_id))
+                before=c.execute('SELECT username,quota_gb,used_gb FROM managed_subscriptions WHERE sub_id=?',(sub_id,)).fetchone()
+                increment=delta/(1024**3)
+                previous=float(before['used_gb'] or 0)
+                after=previous+increment
+                c.execute('UPDATE managed_subscriptions SET used_gb=? WHERE sub_id=?',(after,sub_id))
                 total_delta+=delta
+                quota=float(before['quota_gb'] or 0)
+                if quota>0 and previous<quota*0.8<=after:
+                    notify_telegram(f'هشدار مصرف ۸۰٪\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} از {quota:.2f} GB')
+                if quota>0 and previous<quota<=after:
+                    notify_telegram(f'حجم اشتراک تمام شد\\nکاربر: {before["username"]}\\nمصرف: {after:.2f} GB\\nاشتراک از desired state حذف می‌شود.')
+
     return {'accepted':True,'node_id':node_id,'updated_users':len(samples),'delta_bytes':total_delta}
 
 @app.get('/api/nodes/{node_id}/desired-outbounds')
@@ -1269,6 +1278,7 @@ def desired_users(node_id: str, authorization: str | None = Header(default=None)
             'username': r['username'],
             'uuid': r['client_uuid'],
             'password': r['client_pass'],
+            'email': r['sub_id'],
         })
     ib = []
     for row in inbounds:
@@ -1299,7 +1309,7 @@ def desired_state(node_id: str, authorization: str | None = Header(default=None)
     _node_exists(node_id)
     with db() as c:
         ob_rows=c.execute('SELECT id,name,type,config_json FROM outbounds WHERE node_id=? AND enabled=1 ORDER BY id',(node_id,)).fetchall()
-        sub_rows=c.execute('SELECT sub_id, username, client_uuid, client_pass, quota_gb, used_gb, expiry, active FROM managed_subscriptions WHERE active=1 ORDER BY id ASC').fetchall()
+        sub_rows=c.execute('SELECT sub_id, username, client_uuid, client_pass, quota_gb, used_gb, expiry, active FROM managed_subscriptions WHERE active=1 AND (assigned_node_id IS NULL OR assigned_node_id=?) ORDER BY id ASC',(node_id,)).fetchall()
         ib_rows=c.execute('SELECT id, name, protocol, port, config_json FROM inbounds WHERE node_id=? AND enabled=1 ORDER BY id ASC',(node_id,)).fetchall()
     outbounds=[]
     for r in ob_rows:
@@ -1312,7 +1322,7 @@ def desired_state(node_id: str, authorization: str | None = Header(default=None)
         ok,_=sub_is_servable(r)
         if not ok: continue
         r=ensure_client_creds(r)
-        users.append({'sub_id':r['sub_id'],'username':r['username'],'uuid':r['client_uuid'],'password':r['client_pass']})
+        users.append({'sub_id':r['sub_id'],'username':r['username'],'uuid':r['client_uuid'],'password':r['client_pass'],'email':r['sub_id']})
     inbounds=[]
     for row in ib_rows:
         d=dict(row)
