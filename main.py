@@ -170,7 +170,10 @@ def refresh_node_health():
     """Mark nodes offline when their heartbeat has gone stale."""
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat(timespec='seconds')
     with db() as c:
+        stale=[dict(x) for x in c.execute("SELECT id,name FROM nodes WHERE status='online' AND (last_seen='' OR last_seen<?)",(cutoff,)).fetchall()]
         c.execute("UPDATE nodes SET status='offline' WHERE status='online' AND (last_seen='' OR last_seen<?)", (cutoff,))
+    for node in stale:
+        notify_telegram(f'هشدار Multi-Tunnel: نود {node["name"]} ({node["id"]}) آفلاین شد.')
 
 def all_nodes(limit=None, offset=0):
     """List nodes newest-first. Without limit returns up to LIST_HARD_CAP (scale guard)."""
@@ -820,6 +823,7 @@ def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_t
         c.execute(
             'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass,assigned_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
             (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass,assigned_node))
+    notify_telegram(f'اشتراک جدید در Multi-Tunnel\\nکاربر: {username}\\nحجم: {quota} GB\\nانقضا: {expiry}\\nنود تخصیص‌یافته: {assigned_node or "تخصیص‌نیافته"}')
     return sid
 @app.post('/admin/subscriptions')
 def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form('')):
@@ -904,6 +908,54 @@ def admin_extend_sub(request: Request, sub_id: str, days: int = Form(30)):
         c.execute('UPDATE managed_subscriptions SET expiry=? WHERE sub_id=?', (new_exp, sub_id))
     audit(a['username'], 'subscription.extend', f"{r['username']} +{days}d")
     return redirect_tab('clients')
+
+
+# --- bulk subscription operations ----------------------------------------
+def _bulk_apply_subscriptions(account, sub_ids, action, reseller=False, days=30):
+    ids=list(dict.fromkeys([str(x).strip() for x in (sub_ids or []) if str(x).strip()]))[:200]
+    if not ids: raise HTTPException(400,'حداقل یک اشتراک انتخاب کنید')
+    if action not in {'enable','disable','toggle','reset_traffic','delete','extend'}:
+        raise HTTPException(400,'عملیات گروهی نامعتبر است')
+    if action=='extend': days=max(1,min(3650,int(days)))
+    changed=0
+    with db() as c:
+        for sid in ids:
+            query='SELECT * FROM managed_subscriptions WHERE sub_id=?'
+            args=[sid]
+            if reseller:
+                query+=' AND owner_id=?'
+                args.append(account['id'])
+            row=c.execute(query,args).fetchone()
+            if not row: continue
+            if action in ('enable','disable','toggle'):
+                active=(1 if action=='enable' else 0 if action=='disable' else 0 if row['active'] else 1)
+                c.execute('UPDATE managed_subscriptions SET active=? WHERE sub_id=?',(active,sid))
+            elif action=='reset_traffic':
+                c.execute('UPDATE managed_subscriptions SET used_gb=0 WHERE sub_id=?',(sid,))
+                c.execute('DELETE FROM node_user_counters WHERE sub_id=?',(sid,))
+            elif action=='delete':
+                c.execute('DELETE FROM managed_subscriptions WHERE sub_id=?',(sid,))
+            elif action=='extend':
+                try: base=date.fromisoformat(str(row['expiry'])[:10])
+                except Exception: base=date.today()
+                if base<date.today(): base=date.today()
+                c.execute('UPDATE managed_subscriptions SET expiry=? WHERE sub_id=?',((base+timedelta(days=days)).isoformat(),sid))
+            changed+=1
+    audit(account['username'],'subscription.bulk',f'action={action}; changed={changed}')
+    notify_telegram(f'عملیات گروهی اشتراک‌ها\\nاپراتور: {account["username"]}\\nعملیات: {action}\\nتعداد: {changed}')
+    return changed
+
+@app.post('/admin/subscriptions/bulk')
+def admin_bulk_subscriptions(request:Request, sub_ids:list[str]=Form(...), action:str=Form(...), days:int=Form(30)):
+    a=require_account(request,'admin')
+    _bulk_apply_subscriptions(a,sub_ids,action,False,days)
+    return redirect_tab('clients')
+
+@app.post('/reseller/subscriptions/bulk')
+def reseller_bulk_subscriptions(request:Request, sub_ids:list[str]=Form(...), action:str=Form(...), days:int=Form(30)):
+    a=require_account(request,'reseller')
+    _bulk_apply_subscriptions(a,sub_ids,action,True,days)
+    return RedirectResponse('/',status_code=303)
 
 # --- reseller self-service on OWN subscriptions only ---------------------
 def _reseller_owned_sub(account_id: int, sub_id: str):
@@ -1138,6 +1190,41 @@ def _node_exists(node_id: str):
     with db() as c:
         if not c.execute('SELECT id FROM nodes WHERE id=?', (node_id,)).fetchone():
             raise HTTPException(404, 'Unknown node')
+
+
+@app.post('/api/nodes/traffic')
+def node_traffic_report(payload:dict,authorization:str|None=Header(default=None)):
+    _require_node_token(authorization)
+    node_id=str(payload.get('node_id',''))
+    samples=payload.get('users',[])
+    if not isinstance(samples,list) or len(samples)>5000:
+        raise HTTPException(400,'Invalid traffic sample list')
+    total_delta=0
+    with db() as c:
+        if not c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone():
+            raise HTTPException(404,'Unknown node')
+        for sample in samples:
+            if not isinstance(sample,dict): continue
+            sub_id=str(sample.get('sub_id',''))
+            try:
+                up=int(sample.get('uplink_bytes',0)); down=int(sample.get('downlink_bytes',0))
+            except (TypeError,ValueError):
+                continue
+            if up<0 or down<0 or up>2**63-1 or down>2**63-1: continue
+            exists=c.execute('SELECT sub_id FROM managed_subscriptions WHERE sub_id=?',(sub_id,)).fetchone()
+            if not exists: continue
+            old=c.execute('SELECT uplink_bytes,downlink_bytes FROM node_user_counters WHERE node_id=? AND sub_id=?',(node_id,sub_id)).fetchone()
+            delta_up=up if not old or up<old['uplink_bytes'] else up-old['uplink_bytes']
+            delta_down=down if not old or down<old['downlink_bytes'] else down-old['downlink_bytes']
+            delta=max(0,delta_up)+max(0,delta_down)
+            c.execute('''INSERT INTO node_user_counters(node_id,sub_id,uplink_bytes,downlink_bytes,updated_at)
+                         VALUES(?,?,?,?,?) ON CONFLICT(node_id,sub_id) DO UPDATE SET
+                         uplink_bytes=excluded.uplink_bytes,downlink_bytes=excluded.downlink_bytes,updated_at=excluded.updated_at''',
+                      (node_id,sub_id,up,down,now()))
+            if delta:
+                c.execute('UPDATE managed_subscriptions SET used_gb=used_gb+? WHERE sub_id=?',(delta/(1024**3),sub_id))
+                total_delta+=delta
+    return {'accepted':True,'node_id':node_id,'updated_users':len(samples),'delta_bytes':total_delta}
 
 @app.get('/api/nodes/{node_id}/desired-outbounds')
 def desired_outbounds(node_id:str, authorization:str|None=Header(default=None)):
