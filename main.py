@@ -372,7 +372,7 @@ def desired_user_records(sub_rows):
             for start in range(0,len(ids),800):
                 chunk=ids[start:start+800]
                 marks=','.join('?' for _ in chunk)
-                rows=c.execute(f'SELECT sub_id,device_key,device_name,client_uuid,client_pass FROM subscription_devices WHERE active=1 AND sub_id IN ({marks})',chunk).fetchall()
+                rows=c.execute(f'SELECT sub_id,device_key,device_name,client_uuid,client_pass,active FROM subscription_devices WHERE sub_id IN ({marks})',chunk).fetchall()
                 for device in rows:
                     device_map.setdefault(device['sub_id'],[]).append(dict(device))
     result=[]
@@ -380,8 +380,9 @@ def desired_user_records(sub_rows):
         sub=dict(row)
         ok,_=sub_is_servable(sub)
         if not ok: continue
-        devices=device_map.get(sub['sub_id']) or []
-        if devices:
+        device_history=device_map.get(sub['sub_id']) or []
+        devices=[d for d in device_history if d['active']]
+        if device_history:
             for device in devices:
                 result.append({'sub_id':sub['sub_id'],'username':sub['username'],
                     'uuid':device['client_uuid'],'password':device['client_pass'],
@@ -528,6 +529,10 @@ def active_subscription_devices(subscription_id: str):
         return [dict(x) for x in c.execute(
             'SELECT device_key,device_name,created_at,last_seen FROM subscription_devices WHERE sub_id=? AND active=1 ORDER BY id',
             (subscription_id,)).fetchall()]
+
+def has_subscription_devices(subscription_id: str):
+    with db() as c:
+        return bool(c.execute('SELECT 1 FROM subscription_devices WHERE sub_id=? LIMIT 1',(subscription_id,)).fetchone())
 
 
 def sub_is_servable(r: dict) -> tuple[bool, str]:
@@ -1172,6 +1177,8 @@ def render_subscription_page(request:Request, subscription_id:str, device_key:st
         raw=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/device/{first["device_key"]}'
         clash_url=raw+'/clash'
         link_sub=get_device_sub_row(subscription_id,first['device_key'])
+    elif has_subscription_devices(subscription_id):
+        raw=''; clash_url=''; link_sub=None
     else:
         raw=str(request.url_for('raw_subscription',subscription_id=subscription_id))
         clash_url=str(request.base_url).rstrip('/')+f'/sub/{subscription_id}/clash'
@@ -1206,7 +1213,8 @@ def register_subscription_device(request:Request,subscription_id:str,device_name
         rows=c.execute('SELECT device_key FROM subscription_devices WHERE sub_id=? AND active=1',(subscription_id,)).fetchall()
         maximum=max(1,min(20,int(sub.get('max_devices') or 3)))
         if len(rows)>=maximum: raise HTTPException(409,f'ظرفیت دستگاه پر است؛ حداکثر {maximum} دستگاه')
-        if not rows:
+        history=c.execute('SELECT 1 FROM subscription_devices WHERE sub_id=? LIMIT 1',(subscription_id,)).fetchone()
+        if not history:
             uid=sub.get('client_uuid') or str(uuidlib.uuid4())
             password=sub.get('client_pass') or secrets.token_urlsafe(16)
         else:
@@ -1231,7 +1239,7 @@ def revoke_subscription_device(subscription_id:str,device_key:str):
 def raw_subscription(subscription_id:str, format: str = Query('base64')):
     r = get_sub_row(subscription_id)
     if not r: raise HTTPException(404,'اشتراک پیدا نشد')
-    if active_subscription_devices(subscription_id): raise HTTPException(403,'برای دریافت اشتراک از لینک اختصاصی دستگاه استفاده کنید')
+    if has_subscription_devices(subscription_id): raise HTTPException(403,'برای دریافت اشتراک از لینک اختصاصی دستگاه استفاده کنید')
     ok, reason = sub_is_servable(r)
     if not ok: raise HTTPException(410, reason)
     r = ensure_client_creds(r)
