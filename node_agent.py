@@ -241,7 +241,7 @@ def apply_managed_dns(profiles):
             ip = str(ipaddress.ip_address(upstream))
             lines.append(f"    forward-addr: {ip}")
         lines.append("")
-    content = "\\n".join(lines) + "\\n" if profiles else ""
+    content = "\n".join(lines) + "\n" if profiles else ""
     UNBOUND_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     if not Path(UNBOUND_BINARY).exists():
         if APPLY:
