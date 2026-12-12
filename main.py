@@ -887,7 +887,7 @@ def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_t
             (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass,assigned_node,max(1,min(20,int(max_devices)))))
         c.execute('INSERT INTO subscription_devices(sub_id,device_key,device_name,client_uuid,client_pass,created_at) VALUES(?,?,?,?,?,?)',
                   (sid,device_key,'دستگاه اول',client_uuid,client_pass,now()))
-    notify_telegram(f'اشتراک جدید در Multi-Tunnel\\nکاربر: {username}\\nحجم: {quota} GB\\nانقضا: {expiry}\\nنود تخصیص‌یافته: {assigned_node or "تخصیص‌نیافته"}')
+    notify_telegram(f'اشتراک جدید در Multi-Tunnel\nکاربر: {username}\\nحجم: {quota} GB\\nانقضا: {expiry}\\nنود تخصیص‌یافته: {assigned_node or "تخصیص‌نیافته"}')
     return sid
 @app.post('/admin/subscriptions')
 def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form(''),max_devices:int=Form(3)):
