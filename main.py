@@ -1,0 +1,1057 @@
+from fastapi import FastAPI, Request, Header, HTTPException, Form, Query
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
+from pathlib import Path
+from datetime import datetime, timezone, date, timedelta
+from urllib.parse import quote, urlencode
+import os, secrets, sqlite3, hashlib, hmac, json, base64, uuid as uuidlib
+from dotenv import load_dotenv
+
+BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / '.env')
+DB_PATH = BASE / 'multitunnel.db'
+app = FastAPI(title='Multi-Tunnel Panel', version='1.1.0')
+app.mount('/static', StaticFiles(directory=str(BASE / 'static')), name='static')
+SESSION_SECRET = os.getenv('MULTITUNNEL_SESSION_SECRET', 'CHANGE-THIS-SESSION-SECRET-BEFORE-PUBLIC-USE')
+app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, https_only=os.getenv('MULTITUNNEL_COOKIE_SECURE','0')=='1', same_site='lax')
+templates = Jinja2Templates(directory=str(BASE / 'templates'))
+API_TOKEN = os.getenv('MULTITUNNEL_API_TOKEN', 'CHANGE-ME-BEFORE-PRODUCTION')
+DEMO_MODE = os.getenv('MULTITUNNEL_DEMO', '0') == '1'
+
+# --- database / migrations -------------------------------------------------
+# Scale defaults: page size for admin/reseller lists (override via env)
+PAGE_SIZE = max(10, min(200, int(os.getenv('MULTITUNNEL_PAGE_SIZE', '50'))))
+LIST_HARD_CAP = max(PAGE_SIZE, min(500, int(os.getenv('MULTITUNNEL_LIST_HARD_CAP', '200'))))
+
+def db():
+    """SQLite connection tuned for concurrent node agents + many readers."""
+    con = sqlite3.connect(DB_PATH, timeout=60, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA foreign_keys=ON')
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA synchronous=NORMAL')
+    con.execute('PRAGMA busy_timeout=60000')
+    con.execute('PRAGMA temp_store=MEMORY')
+    con.execute('PRAGMA cache_size=-64000')  # ~64MB page cache
+    return con
+
+def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
+def hash_password(password, salt=None):
+    salt=salt or secrets.token_bytes(16)
+    return salt.hex()+':'+hashlib.pbkdf2_hmac('sha256',password.encode(),salt,310000).hex()
+def verify_password(password, stored):
+    try:
+        salt_hex,digest=stored.split(':',1)
+        return hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(salt_hex),310000).hex(),digest)
+    except Exception: return False
+
+def init_db():
+    with db() as c:
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS accounts(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL,
+          password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','reseller')),
+          active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, balance REAL NOT NULL DEFAULT 0,
+          commission REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS managed_subscriptions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, sub_id TEXT UNIQUE NOT NULL,
+          owner_id INTEGER NOT NULL REFERENCES accounts(id), plan TEXT NOT NULL, quota_gb INTEGER NOT NULL,
+          used_gb REAL NOT NULL DEFAULT 0, expiry TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL, note TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS nodes(
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, region TEXT DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending', cpu REAL DEFAULT 0, ram REAL DEFAULT 0, disk REAL DEFAULT 0,
+          traffic_gb REAL DEFAULT 0, last_seen TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS inbounds(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, protocol TEXT NOT NULL,
+          port INTEGER NOT NULL, node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          enabled INTEGER NOT NULL DEFAULT 1, remark TEXT DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS outbounds(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, type TEXT NOT NULL,
+          node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, config_json TEXT NOT NULL DEFAULT '{}',
+          enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS audit_logs(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
+          detail TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS login_attempts(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, attempted_at TEXT NOT NULL, success INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS panel_settings(
+          setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL);
+        ''')
+        # Safe additive migrations for databases created by earlier demo builds.
+        cols={r['name'] for r in c.execute('PRAGMA table_info(accounts)')}
+        if 'balance' not in cols: c.execute('ALTER TABLE accounts ADD COLUMN balance REAL NOT NULL DEFAULT 0')
+        if 'commission' not in cols: c.execute('ALTER TABLE accounts ADD COLUMN commission REAL NOT NULL DEFAULT 0')
+        if 'default_theme' not in cols: c.execute("ALTER TABLE accounts ADD COLUMN default_theme TEXT NOT NULL DEFAULT 'emerald'")
+        subcols={r['name'] for r in c.execute('PRAGMA table_info(managed_subscriptions)')}
+        if 'note' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN note TEXT DEFAULT ''")
+        if 'subscription_theme' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN subscription_theme TEXT DEFAULT ''")
+        incols={r['name'] for r in c.execute('PRAGMA table_info(inbounds)')}
+        if 'config_json' not in incols: c.execute("ALTER TABLE inbounds ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
+        subcols={r['name'] for r in c.execute('PRAGMA table_info(managed_subscriptions)')}
+        if 'client_uuid' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN client_uuid TEXT DEFAULT ''")
+        if 'client_pass' not in subcols: c.execute("ALTER TABLE managed_subscriptions ADD COLUMN client_pass TEXT DEFAULT ''")
+        # Indexes for high node / high user scale
+        c.executescript('''
+        CREATE INDEX IF NOT EXISTS idx_subs_owner_id ON managed_subscriptions(owner_id);
+        CREATE INDEX IF NOT EXISTS idx_subs_active ON managed_subscriptions(active);
+        CREATE INDEX IF NOT EXISTS idx_subs_expiry ON managed_subscriptions(expiry);
+        CREATE INDEX IF NOT EXISTS idx_subs_owner_id_id ON managed_subscriptions(owner_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_subs_username ON managed_subscriptions(username);
+        CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
+        CREATE INDEX IF NOT EXISTS idx_nodes_created ON nodes(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_inbounds_node ON inbounds(node_id);
+        CREATE INDEX IF NOT EXISTS idx_inbounds_enabled ON inbounds(enabled);
+        CREATE INDEX IF NOT EXISTS idx_outbounds_node ON outbounds(node_id);
+        CREATE INDEX IF NOT EXISTS idx_outbounds_node_enabled ON outbounds(node_id, enabled);
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(id DESC);
+        CREATE INDEX IF NOT EXISTS idx_login_attempts_user_time ON login_attempts(username, attempted_at);
+        CREATE INDEX IF NOT EXISTS idx_accounts_role ON accounts(role);
+        ''')
+        if not c.execute("SELECT id FROM accounts WHERE role='admin' LIMIT 1").fetchone():
+            c.execute('INSERT INTO accounts(username,password_hash,role,created_at) VALUES(?,?,?,?)',(
+                os.getenv('MULTITUNNEL_ADMIN_USER','admin'),hash_password(os.getenv('MULTITUNNEL_ADMIN_PASSWORD','Admin@12345')),'admin',now()))
+        if not c.execute("SELECT setting_key FROM panel_settings WHERE setting_key='subscription_theme'").fetchone():
+            c.execute("INSERT INTO panel_settings(setting_key,setting_value) VALUES('subscription_theme','emerald')")
+init_db()
+
+def _page_params(request, prefix=''):
+    """Parse 1-based page number from query string; return (page, offset, limit)."""
+    key = f'{prefix}page' if prefix else 'page'
+    try:
+        page = max(1, int(request.query_params.get(key, '1')))
+    except (TypeError, ValueError):
+        page = 1
+    limit = PAGE_SIZE
+    offset = (page - 1) * limit
+    return page, offset, limit
+
+def _enrich_sub_row(x):
+    d = dict(x)
+    d['state'] = 'منقضی' if expiry_passed(d['expiry']) else (
+        'غیرفعال' if not d['active'] else (
+            'تکمیل حجم' if d['quota_gb'] and d['used_gb'] >= d['quota_gb'] else 'فعال'))
+    return d
+
+def audit(actor, action, detail):
+    with db() as c: c.execute('INSERT INTO audit_logs(actor,action,detail,created_at) VALUES(?,?,?,?)',(actor,action,detail[:500],now()))
+def current_account(request):
+    aid=request.session.get('account_id')
+    if not aid: return None
+    with db() as c: r=c.execute('SELECT * FROM accounts WHERE id=? AND active=1',(aid,)).fetchone()
+    return dict(r) if r else None
+def require_account(request, role=None):
+    a=current_account(request)
+    if not a: raise HTTPException(status_code=401,detail='برای ادامه وارد شوید')
+    if role and a['role']!=role: raise HTTPException(status_code=403,detail='دسترسی مجاز نیست')
+    return a
+def redirect_tab(tab): return RedirectResponse('/#'+tab,status_code=303)
+def expiry_passed(value):
+    try: return date.fromisoformat(value[:10]) < date.today()
+    except Exception: return False
+
+def all_nodes(limit=None, offset=0):
+    """List nodes newest-first. Without limit returns up to LIST_HARD_CAP (scale guard)."""
+    lim = LIST_HARD_CAP if limit is None else max(1, min(int(limit), LIST_HARD_CAP))
+    off = max(0, int(offset))
+    with db() as c:
+        rows = c.execute('SELECT * FROM nodes ORDER BY created_at DESC LIMIT ? OFFSET ?', (lim, off)).fetchall()
+        total = c.execute('SELECT COUNT(*) n FROM nodes').fetchone()['n']
+    return [dict(x) for x in rows], total
+
+def all_subs(owner_id=None, limit=None, offset=0, q: str | None = None):
+    """List subscriptions newest-first, optional owner filter / search, with pagination."""
+    lim = LIST_HARD_CAP if limit is None else max(1, min(int(limit), LIST_HARD_CAP))
+    off = max(0, int(offset))
+    q = (q or '').strip()
+    like = f'%{q}%' if q else None
+    with db() as c:
+        if owner_id is None:
+            if like:
+                total = c.execute(
+                    'SELECT COUNT(*) n FROM managed_subscriptions s WHERE s.username LIKE ? OR s.plan LIKE ? OR s.sub_id LIKE ? OR IFNULL(s.note,\'\') LIKE ?',
+                    (like, like, like, like)).fetchone()['n']
+                rows = c.execute(
+                    'SELECT s.*,a.username AS reseller FROM managed_subscriptions s '
+                    'JOIN accounts a ON a.id=s.owner_id '
+                    'WHERE s.username LIKE ? OR s.plan LIKE ? OR s.sub_id LIKE ? OR IFNULL(s.note,\'\') LIKE ? '
+                    'ORDER BY s.id DESC LIMIT ? OFFSET ?',
+                    (like, like, like, like, lim, off)).fetchall()
+            else:
+                total = c.execute('SELECT COUNT(*) n FROM managed_subscriptions').fetchone()['n']
+                rows = c.execute(
+                    'SELECT s.*,a.username AS reseller FROM managed_subscriptions s '
+                    'JOIN accounts a ON a.id=s.owner_id ORDER BY s.id DESC LIMIT ? OFFSET ?',
+                    (lim, off)).fetchall()
+        else:
+            if like:
+                total = c.execute(
+                    'SELECT COUNT(*) n FROM managed_subscriptions WHERE owner_id=? AND (username LIKE ? OR plan LIKE ? OR sub_id LIKE ? OR IFNULL(note,\'\') LIKE ?)',
+                    (owner_id, like, like, like, like)).fetchone()['n']
+                rows = c.execute(
+                    'SELECT * FROM managed_subscriptions WHERE owner_id=? AND (username LIKE ? OR plan LIKE ? OR sub_id LIKE ? OR IFNULL(note,\'\') LIKE ?) ORDER BY id DESC LIMIT ? OFFSET ?',
+                    (owner_id, like, like, like, like, lim, off)).fetchall()
+            else:
+                total = c.execute('SELECT COUNT(*) n FROM managed_subscriptions WHERE owner_id=?', (owner_id,)).fetchone()['n']
+                rows = c.execute(
+                    'SELECT * FROM managed_subscriptions WHERE owner_id=? ORDER BY id DESC LIMIT ? OFFSET ?',
+                    (owner_id, lim, off)).fetchall()
+    return [_enrich_sub_row(x) for x in rows], total
+
+def nodes_for_select():
+    """Lightweight node list for form dropdowns (id + name only)."""
+    with db() as c:
+        return [dict(x) for x in c.execute(
+            'SELECT id,name,status FROM nodes ORDER BY name ASC LIMIT ?', (LIST_HARD_CAP,)).fetchall()]
+
+def format_bytes(size):
+    value=float(max(0,size))
+    for unit in ('B','KB','MB','GB','TB'):
+        if value<1024 or unit=='TB': return f'{value:.2f} {unit}'
+        value/=1024
+    return f'{value:.2f} TB'
+
+# --- subscription protocol links (PasarGuard-class client export) ----------
+PROXY_INBOUND_PROTOCOLS = {'VLESS', 'VMess', 'Trojan', 'Shadowsocks', 'Hysteria2', 'TUIC'}
+
+def _b64(data: str) -> str:
+    return base64.urlsafe_b64encode(data.encode('utf-8')).decode('ascii').rstrip('=')
+
+def _b64std(data: str) -> str:
+    return base64.b64encode(data.encode('utf-8')).decode('ascii')
+
+def default_inbound_config(protocol: str) -> dict:
+    """Sensible defaults so new inbounds immediately produce client links."""
+    p = (protocol or '').upper()
+    uid = str(uuidlib.uuid4())
+    if p == 'VLESS':
+        return {'uuid': uid, 'encryption': 'none', 'security': 'reality', 'sni': 'www.cloudflare.com',
+                'fp': 'chrome', 'pbk': '', 'sid': '', 'spx': '/', 'flow': '', 'network': 'tcp'}
+    if p == 'VMESS':
+        return {'uuid': uid, 'alterId': 0, 'security': 'auto', 'network': 'ws', 'path': '/mt',
+                'host': '', 'tls': 'tls', 'sni': ''}
+    if p == 'TROJAN':
+        return {'password': secrets.token_urlsafe(18), 'sni': 'www.cloudflare.com', 'network': 'tcp', 'path': ''}
+    if p == 'SHADOWSCOCKS' or p == 'SHADOWSOCKS':
+        return {'method': 'chacha20-ietf-poly1305', 'password': secrets.token_urlsafe(16)}
+    if p == 'HYSTERIA2':
+        return {'password': secrets.token_urlsafe(18), 'sni': 'www.cloudflare.com', 'obfs': ''}
+    if p == 'TUIC':
+        return {'uuid': uid, 'password': secrets.token_urlsafe(12), 'congestion_control': 'bbr', 'sni': ''}
+    return {}
+
+def load_inbound_cfg(row) -> dict:
+    try:
+        cfg = json.loads(row['config_json'] or '{}')
+        if isinstance(cfg, dict) and cfg:
+            return cfg
+    except Exception:
+        pass
+    return default_inbound_config(row['protocol'])
+
+def build_share_link(protocol: str, host: str, port: int, name: str, cfg: dict) -> str | None:
+    """Build a standard share URI for common proxy protocols."""
+    tag = quote(name or protocol)
+    p = (protocol or '').upper()
+    host = (host or '').strip()
+    if not host or not port:
+        return None
+    if p == 'VLESS':
+        uid = cfg.get('uuid') or str(uuidlib.uuid4())
+        q = {
+            'encryption': cfg.get('encryption', 'none'),
+            'security': cfg.get('security', 'none'),
+            'type': cfg.get('network', cfg.get('type', 'tcp')),
+        }
+        for k_src, k_dst in [('sni', 'sni'), ('fp', 'fp'), ('pbk', 'pbk'), ('sid', 'sid'),
+                             ('spx', 'spx'), ('flow', 'flow'), ('path', 'path'), ('host', 'host'),
+                             ('serviceName', 'serviceName'), ('alpn', 'alpn')]:
+            if cfg.get(k_src):
+                q[k_dst] = cfg[k_src]
+        return f"vless://{uid}@{host}:{port}?{urlencode(q)}#{tag}"
+    if p == 'VMESS':
+        body = {
+            'v': '2', 'ps': name or 'vmess', 'add': host, 'port': str(port),
+            'id': cfg.get('uuid') or str(uuidlib.uuid4()), 'aid': str(cfg.get('alterId', 0)),
+            'scy': cfg.get('security', 'auto'), 'net': cfg.get('network', 'tcp'),
+            'type': cfg.get('headerType', 'none'), 'host': cfg.get('host', ''),
+            'path': cfg.get('path', ''), 'tls': cfg.get('tls', ''), 'sni': cfg.get('sni', ''),
+        }
+        return 'vmess://' + _b64std(json.dumps(body, ensure_ascii=False))
+    if p == 'TROJAN':
+        password = cfg.get('password') or secrets.token_urlsafe(12)
+        q = {'security': 'tls', 'type': cfg.get('network', 'tcp')}
+        if cfg.get('sni'): q['sni'] = cfg['sni']
+        if cfg.get('path'): q['path'] = cfg['path']
+        if cfg.get('host'): q['host'] = cfg['host']
+        return f"trojan://{quote(password)}@{host}:{port}?{urlencode(q)}#{tag}"
+    if p == 'SHADOWSOCKS':
+        method = cfg.get('method', 'chacha20-ietf-poly1305')
+        password = cfg.get('password') or secrets.token_urlsafe(12)
+        userinfo = _b64std(f'{method}:{password}')
+        return f"ss://{userinfo}@{host}:{port}#{tag}"
+    if p == 'HYSTERIA2':
+        password = cfg.get('password') or secrets.token_urlsafe(12)
+        q = {}
+        if cfg.get('sni'): q['sni'] = cfg['sni']
+        if cfg.get('obfs'): q['obfs'] = cfg['obfs']
+        qs = ('?' + urlencode(q)) if q else ''
+        return f"hysteria2://{quote(password)}@{host}:{port}{qs}#{tag}"
+    if p == 'TUIC':
+        uid = cfg.get('uuid') or str(uuidlib.uuid4())
+        password = cfg.get('password') or ''
+        q = {'congestion_control': cfg.get('congestion_control', 'bbr')}
+        if cfg.get('sni'): q['sni'] = cfg['sni']
+        auth = f'{uid}:{password}' if password else uid
+        return f"tuic://{auth}@{host}:{port}?{urlencode(q)}#{tag}"
+    return None
+
+def fetch_enabled_proxy_inbounds():
+    with db() as c:
+        rows = c.execute(
+            '''SELECT i.id, i.name, i.protocol, i.port, i.config_json, i.remark, n.host, n.name AS node_name, n.region
+               FROM inbounds i JOIN nodes n ON n.id = i.node_id
+               WHERE i.enabled = 1 ORDER BY i.id ASC'''
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+def ensure_client_creds(sub: dict) -> dict:
+    """Guarantee each subscription has unique client uuid/password for core sync."""
+    uid = (sub.get('client_uuid') or '').strip()
+    pw = (sub.get('client_pass') or '').strip()
+    if uid and pw:
+        return sub
+    uid = uid or str(uuidlib.uuid4())
+    pw = pw or secrets.token_urlsafe(16)
+    with db() as c:
+        c.execute('UPDATE managed_subscriptions SET client_uuid=?, client_pass=? WHERE sub_id=?',
+                  (uid, pw, sub['sub_id']))
+    sub = dict(sub)
+    sub['client_uuid'] = uid
+    sub['client_pass'] = pw
+    return sub
+
+def cfg_for_sub_user(inbound_cfg: dict, sub: dict) -> dict:
+    """Override inbound template credentials with per-subscription identity."""
+    cfg = dict(inbound_cfg or {})
+    sub = ensure_client_creds(sub)
+    cfg['uuid'] = sub['client_uuid']
+    cfg['password'] = sub['client_pass']
+    return cfg
+
+def subscription_share_links(sub: dict | None = None, sub_username: str = '') -> list[str]:
+    links = []
+    username = (sub or {}).get('username') or sub_username or ''
+    for row in fetch_enabled_proxy_inbounds():
+        if row['protocol'] not in PROXY_INBOUND_PROTOCOLS:
+            continue
+        cfg = load_inbound_cfg(row)
+        if sub:
+            cfg = cfg_for_sub_user(cfg, sub)
+        label = f"{row['name']}" + (f" · {row['region']}" if row.get('region') else '')
+        if username:
+            label = f"{label} · {username}"
+        link = build_share_link(row['protocol'], row['host'], int(row['port']), label, cfg)
+        if link:
+            links.append(link)
+    return links
+
+def subscription_payload_text(sub: dict | None = None, sub_username: str = '') -> str:
+    links = subscription_share_links(sub, sub_username=sub_username)
+    if not links:
+        return (
+            '# Multi-Tunnel\n'
+            '# هنوز Inbound پروکسی فعالی (VLESS/VMess/Trojan/SS/Hysteria2/TUIC) ثبت نشده است.\n'
+            '# از داشبورد مدیر → ورودی‌ها یک Inbound بسازید تا لینک اشتراک تولید شود.\n'
+        )
+    return '\n'.join(links) + '\n'
+
+def subscription_payload_base64(sub: dict | None = None, sub_username: str = '') -> str:
+    return _b64std(subscription_payload_text(sub, sub_username=sub_username))
+
+def subscription_payload_clash(sub: dict | None = None, sub_username: str = '') -> str:
+    """Minimal Clash Meta proxy list from enabled inbounds (per-user credentials)."""
+    proxies = []
+    names = []
+    for row in fetch_enabled_proxy_inbounds():
+        if row['protocol'] not in PROXY_INBOUND_PROTOCOLS:
+            continue
+        cfg = load_inbound_cfg(row)
+        if sub:
+            cfg = cfg_for_sub_user(cfg, sub)
+        name = f"{row['name']}-{row['id']}"
+        p = row['protocol'].upper()
+        host, port = row['host'], int(row['port'])
+        item = None
+        if p == 'VLESS':
+            item = {
+                'name': name, 'type': 'vless', 'server': host, 'port': port,
+                'uuid': cfg.get('uuid'), 'network': cfg.get('network', 'tcp'),
+                'tls': cfg.get('security') in ('tls', 'reality'),
+                'servername': cfg.get('sni', ''), 'client-fingerprint': cfg.get('fp', 'chrome'),
+                'udp': True,
+            }
+            if cfg.get('security') == 'reality':
+                item['reality-opts'] = {'public-key': cfg.get('pbk', ''), 'short-id': cfg.get('sid', '')}
+        elif p == 'VMESS':
+            item = {
+                'name': name, 'type': 'vmess', 'server': host, 'port': port,
+                'uuid': cfg.get('uuid'), 'alterId': int(cfg.get('alterId', 0)),
+                'cipher': cfg.get('security', 'auto'), 'network': cfg.get('network', 'tcp'),
+                'tls': bool(cfg.get('tls')), 'udp': True,
+            }
+        elif p == 'TROJAN':
+            item = {
+                'name': name, 'type': 'trojan', 'server': host, 'port': port,
+                'password': cfg.get('password'), 'sni': cfg.get('sni', ''), 'udp': True,
+            }
+        elif p == 'SHADOWSOCKS':
+            item = {
+                'name': name, 'type': 'ss', 'server': host, 'port': port,
+                'cipher': cfg.get('method', 'chacha20-ietf-poly1305'),
+                'password': cfg.get('password'), 'udp': True,
+            }
+        if item:
+            proxies.append(item)
+            names.append(name)
+    if not proxies:
+        return 'proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n'
+    # YAML-ish minimal (enough for many importers)
+    lines = ['proxies:']
+    for px in proxies:
+        lines.append(f"  - name: \"{px['name']}\"")
+        for k, v in px.items():
+            if k == 'name':
+                continue
+            if isinstance(v, bool):
+                lines.append(f"    {k}: {'true' if v else 'false'}")
+            elif isinstance(v, dict):
+                lines.append(f"    {k}:")
+                for kk, vv in v.items():
+                    lines.append(f"      {kk}: \"{vv}\"")
+            else:
+                lines.append(f"    {k}: {json.dumps(v, ensure_ascii=False)}")
+    lines.append('proxy-groups:')
+    lines.append(f"  - name: \"Multi-Tunnel\"")
+    lines.append(f"    type: select")
+    lines.append(f"    proxies:")
+    for n in names:
+        lines.append(f"      - \"{n}\"")
+    lines.append('rules:')
+    lines.append('  - MATCH,Multi-Tunnel')
+    return '\n'.join(lines) + '\n'
+
+def get_sub_row(subscription_id: str):
+    with db() as c:
+        row = c.execute('SELECT * FROM managed_subscriptions WHERE sub_id=?', (subscription_id,)).fetchone()
+    return dict(row) if row else None
+
+def sub_is_servable(r: dict) -> tuple[bool, str]:
+    if not r.get('active'):
+        return False, 'اشتراک غیرفعال است'
+    if expiry_passed(r.get('expiry') or ''):
+        return False, 'اشتراک منقضی شده است'
+    quota = float(r.get('quota_gb') or 0)
+    used = float(r.get('used_gb') or 0)
+    if quota > 0 and used >= quota:
+        return False, 'حجم اشتراک به پایان رسیده است'
+    return True, 'ok'
+
+# --- authentication -------------------------------------------------------
+@app.get('/login',response_class=HTMLResponse)
+def login_page(request:Request):
+    if current_account(request): return RedirectResponse('/',status_code=303)
+    return templates.TemplateResponse('login.html',{'request':request,'error':None})
+@app.post('/login',response_class=HTMLResponse)
+def login(request:Request,username:str=Form(...),password:str=Form(...)):
+    uname=username.strip()
+    with db() as c:
+        recent=c.execute("SELECT COUNT(*) n FROM login_attempts WHERE username=? AND attempted_at>? AND success=0",(uname,datetime.now(timezone.utc).replace(minute=0,second=0,microsecond=0).isoformat())).fetchone()['n']
+        row=c.execute('SELECT * FROM accounts WHERE username=? AND active=1',(uname,)).fetchone()
+        ok=bool(row and verify_password(password,row['password_hash']) and recent<10)
+        c.execute('INSERT INTO login_attempts(username,attempted_at,success) VALUES(?,?,?)',(uname,now(),int(ok)))
+    if not ok:
+        return templates.TemplateResponse('login.html',{'request':request,'error':'ورود ناموفق است؛ اطلاعات را بررسی کنید یا بعداً تلاش کنید.'},status_code=401)
+    request.session.clear(); request.session['account_id']=row['id']
+    audit(uname,'login','ورود موفق')
+    return RedirectResponse('/',status_code=303)
+@app.post('/logout')
+def logout(request:Request):
+    a=current_account(request); request.session.clear()
+    if a: audit(a['username'],'logout','خروج از پنل')
+    return RedirectResponse('/login',status_code=303)
+
+# --- main console ---------------------------------------------------------
+@app.get('/',response_class=HTMLResponse)
+def dashboard(request:Request):
+    a=current_account(request)
+    if not a: return RedirectResponse('/login',status_code=303)
+    if a['role']=='reseller':
+        page, offset, limit = _page_params(request)
+        q = (request.query_params.get('q') or '').strip()
+        subs, subs_total = all_subs(a['id'], limit=limit, offset=offset, q=q)
+        reseller_theme=a.get('default_theme') if a.get('default_theme') in SUBSCRIPTION_THEMES else 'emerald'
+        pages = max(1, (subs_total + limit - 1) // limit)
+        return templates.TemplateResponse('reseller.html',{
+            'request':request,'account':a,'subs':subs,'subs_total':subs_total,
+            'page':page,'pages':pages,'page_size':limit,'q':q,
+            'format_bytes':format_bytes,'themes':SUBSCRIPTION_THEMES,'reseller_theme':reseller_theme})
+    page_c, off_c, lim_c = _page_params(request, 'c')
+    page_n, off_n, lim_n = _page_params(request, 'n')
+    q = (request.query_params.get('q') or '').strip()
+    with db() as c:
+        counts={
+          'nodes':c.execute('SELECT COUNT(*) n FROM nodes').fetchone()['n'],
+          'online':c.execute("SELECT COUNT(*) n FROM nodes WHERE status='online'").fetchone()['n'],
+          'inbounds':c.execute('SELECT COUNT(*) n FROM inbounds').fetchone()['n'],
+          'outbounds':c.execute('SELECT COUNT(*) n FROM outbounds').fetchone()['n'],
+          'clients':c.execute('SELECT COUNT(*) n FROM managed_subscriptions').fetchone()['n'],
+          'resellers':c.execute("SELECT COUNT(*) n FROM accounts WHERE role='reseller'").fetchone()['n']}
+        reps=[dict(x) for x in c.execute(
+            "SELECT id,username,active,created_at,balance,commission FROM accounts WHERE role='reseller' ORDER BY id DESC LIMIT ?",
+            (LIST_HARD_CAP,)).fetchall()]
+        theme_row=c.execute("SELECT setting_value FROM panel_settings WHERE setting_key='subscription_theme'").fetchone()
+        subscription_theme=theme_row['setting_value'] if theme_row else 'emerald'
+        logs=[dict(x) for x in c.execute('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 12').fetchall()]
+        inbounds=[dict(x) for x in c.execute(
+            'SELECT i.*,n.name node_name FROM inbounds i JOIN nodes n ON n.id=i.node_id ORDER BY i.id DESC LIMIT ?',
+            (LIST_HARD_CAP,)).fetchall()]
+        outbounds=[dict(x) for x in c.execute(
+            'SELECT o.*,n.name node_name FROM outbounds o JOIN nodes n ON n.id=o.node_id ORDER BY o.id DESC LIMIT ?',
+            (LIST_HARD_CAP,)).fetchall()]
+    nodes, nodes_total = all_nodes(limit=lim_n, offset=off_n)
+    subs, subs_total = all_subs(limit=lim_c, offset=off_c, q=q)
+    return templates.TemplateResponse('dashboard.html',{
+        'request':request,'account':a,'counts':counts,
+        'nodes':nodes,'nodes_total':nodes_total,'n_page':page_n,'n_pages':max(1,(nodes_total+lim_n-1)//lim_n),
+        'subs':subs,'subs_total':subs_total,'c_page':page_c,'c_pages':max(1,(subs_total+lim_c-1)//lim_c),
+        'page_size':lim_c,'resellers':reps,'logs':logs,'inbounds':inbounds,'outbounds':outbounds,
+        'demo':DEMO_MODE,'subscription_theme':subscription_theme,'select_nodes':nodes_for_select(),'q':q})
+
+# --- nodes ---------------------------------------------------------------
+@app.post('/admin/nodes')
+def create_node(request:Request,name:str=Form(...),host:str=Form(...),region:str=Form('')):
+    a=require_account(request,'admin'); nid='node_'+secrets.token_hex(5)
+    if len(name.strip())<2 or len(host.strip())<3: raise HTTPException(400,'نام و آدرس نود معتبر نیست')
+    with db() as c: c.execute('INSERT INTO nodes(id,name,host,region,status,created_at) VALUES(?,?,?,?,?,?)',(nid,name.strip()[:80],host.strip()[:255],region.strip()[:60],'pending',now()))
+    audit(a['username'],'node.create',f'{name} · {host}'); return redirect_tab('nodes')
+@app.post('/admin/nodes/{node_id}/delete')
+def delete_node(request:Request,node_id:str):
+    a=require_account(request,'admin')
+    with db() as c: c.execute('DELETE FROM nodes WHERE id=?',(node_id,))
+    audit(a['username'],'node.delete',node_id); return redirect_tab('nodes')
+
+# --- inbounds (stored configuration catalogue; not yet applied to daemons) -
+@app.post('/admin/inbounds')
+def create_inbound(
+    request: Request,
+    name: str = Form(...),
+    protocol: str = Form(...),
+    port: int = Form(...),
+    node_id: str = Form(...),
+    remark: str = Form(''),
+    config_json: str = Form(''),
+):
+    a = require_account(request, 'admin')
+    allowed = {'VLESS', 'VMess', 'Trojan', 'Shadowsocks', 'WireGuard', 'Hysteria2', 'TUIC', 'OpenVPN', 'IPsec', 'GRE', 'IPIP', 'VXLAN', 'TCP Forward', 'UDP Forward', 'SSH'}
+    if protocol not in allowed or not 1 <= port <= 65535:
+        raise HTTPException(400, 'پروتکل یا پورت معتبر نیست')
+    if config_json and config_json.strip():
+        try:
+            cfg = json.loads(config_json)
+            if not isinstance(cfg, dict):
+                raise ValueError('not object')
+        except Exception:
+            raise HTTPException(400, 'config_json باید JSON شیء معتبر باشد')
+    else:
+        cfg = default_inbound_config(protocol)
+    with db() as c:
+        if not c.execute('SELECT id FROM nodes WHERE id=?', (node_id,)).fetchone():
+            raise HTTPException(404, 'نود پیدا نشد')
+        c.execute(
+            'INSERT INTO inbounds(name,protocol,port,node_id,remark,created_at,config_json) VALUES(?,?,?,?,?,?,?)',
+            (name.strip()[:80], protocol, port, node_id, remark[:200], now(), json.dumps(cfg, ensure_ascii=False)),
+        )
+    audit(a['username'], 'inbound.create', f'{protocol}:{port} on {node_id}')
+    return redirect_tab('inbounds')
+@app.post('/admin/inbounds/{inbound_id}/toggle')
+def toggle_inbound(request:Request,inbound_id:int):
+    a=require_account(request,'admin')
+    with db() as c:
+        r=c.execute('SELECT enabled,name FROM inbounds WHERE id=?',(inbound_id,)).fetchone()
+        if not r: raise HTTPException(404,'ورودی پیدا نشد')
+        c.execute('UPDATE inbounds SET enabled=? WHERE id=?',(0 if r['enabled'] else 1,inbound_id))
+    audit(a['username'],'inbound.toggle',r['name']); return redirect_tab('inbounds')
+@app.post('/admin/inbounds/{inbound_id}/delete')
+def delete_inbound(request:Request,inbound_id:int):
+    a=require_account(request,'admin')
+    with db() as c: c.execute('DELETE FROM inbounds WHERE id=?',(inbound_id,))
+    audit(a['username'],'inbound.delete',str(inbound_id)); return redirect_tab('inbounds')
+
+# --- outbounds -------------------------------------------------------------
+OUTBOUND_TYPES = {
+ 'freedom','blackhole','dns','socks','http','shadowsocks','wireguard','openvpn','ipsec',
+ 'ssh','trojan','vless','vmess','hysteria2','tuic','tor','direct','reject','selector','urltest',
+ 'tcp','udp','wireguard-go','gre','ipip','vxlan','tproxy','tun','http-connect','socks5'
+}
+
+def validate_outbound_config(kind, raw):
+    try: cfg=json.loads(raw or '{}')
+    except json.JSONDecodeError: raise HTTPException(400,'ساختار تنظیمات باید JSON معتبر باشد')
+    if not isinstance(cfg,dict): raise HTTPException(400,'تنظیمات باید یک شیء JSON باشد')
+    endpoint_types={'socks','socks5','http','http-connect','ssh','trojan','vless','vmess','shadowsocks','hysteria2','tuic'}
+    if kind in endpoint_types:
+        server=cfg.get('server') or cfg.get('address') or cfg.get('endpoint')
+        port=cfg.get('server_port',cfg.get('port'))
+        if not isinstance(server,str) or not server.strip(): raise HTTPException(400,'برای این نوع Outbound مقدار server لازم است')
+        if not isinstance(port,int) or not 1<=port<=65535: raise HTTPException(400,'پورت server_port باید بین 1 تا 65535 باشد')
+    if kind=='dns':
+        servers=cfg.get('servers')
+        if not isinstance(servers,list) or not servers: raise HTTPException(400,'برای DNS حداقل یک سرور در آرایه servers وارد کنید')
+        if any(not isinstance(x,(str,dict)) for x in servers): raise HTTPException(400,'هر DNS server باید متن یا شیء JSON باشد')
+    if kind=='wireguard':
+        iface=cfg.get('interface') if isinstance(cfg.get('interface'),dict) else cfg
+        if not (iface.get('private_key') or iface.get('PrivateKey')): raise HTTPException(400,'کلید خصوصی WireGuard در interface.private_key لازم است')
+        if not (iface.get('address') or iface.get('addresses')): raise HTTPException(400,'آدرس Interface در address لازم است')
+        if not isinstance(cfg.get('peers'),list) or not cfg['peers']: raise HTTPException(400,'حداقل یک Peer در peers لازم است')
+    if kind=='openvpn':
+        text=cfg.get('config_text') or cfg.get('client_config')
+        if not isinstance(text,str) or 'client' not in text.split() or not any(line.strip().startswith('remote ') for line in text.splitlines()):
+            raise HTTPException(400,'برای OpenVPN کانفیگ کلاینت شامل client و remote در config_text لازم است')
+    return cfg
+
+@app.post('/admin/outbounds')
+def create_outbound(request:Request,name:str=Form(...),kind:str=Form(...),node_id:str=Form(...),config_json:str=Form('{}')):
+    a=require_account(request,'admin'); kind=kind.strip().lower()
+    if kind not in OUTBOUND_TYPES: raise HTTPException(400,'نوع Outbound پشتیبانی نمی‌شود')
+    if len(name.strip())<2: raise HTTPException(400,'نام Outbound معتبر نیست')
+    cfg=validate_outbound_config(kind,config_json)
+    with db() as c:
+        if not c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone(): raise HTTPException(404,'نود پیدا نشد')
+        c.execute('INSERT INTO outbounds(name,type,node_id,config_json,created_at) VALUES(?,?,?,?,?)',(name.strip()[:80],kind,node_id,json.dumps(cfg,ensure_ascii=False),now()))
+    audit(a['username'],'outbound.create',f'{kind} · {name} · {node_id}'); return redirect_tab('outbounds')
+
+@app.post('/admin/outbounds/{outbound_id}/toggle')
+def toggle_outbound(request:Request,outbound_id:int):
+    a=require_account(request,'admin')
+    with db() as c:
+        r=c.execute('SELECT enabled,name FROM outbounds WHERE id=?',(outbound_id,)).fetchone()
+        if not r: raise HTTPException(404,'Outbound پیدا نشد')
+        c.execute('UPDATE outbounds SET enabled=? WHERE id=?',(0 if r['enabled'] else 1,outbound_id))
+    audit(a['username'],'outbound.toggle',r['name']); return redirect_tab('outbounds')
+
+@app.post('/admin/outbounds/{outbound_id}/delete')
+def delete_outbound(request:Request,outbound_id:int):
+    a=require_account(request,'admin')
+    with db() as c: c.execute('DELETE FROM outbounds WHERE id=?',(outbound_id,))
+    audit(a['username'],'outbound.delete',str(outbound_id)); return redirect_tab('outbounds')
+
+# --- clients and subscriptions -------------------------------------------
+def make_subscription(owner_id,username,plan,quota,expiry,note='',subscription_theme=''):
+    sid=secrets.token_urlsafe(12).replace('-','').replace('_','')
+    client_uuid=str(uuidlib.uuid4())
+    client_pass=secrets.token_urlsafe(16)
+    with db() as c:
+        c.execute(
+            'INSERT INTO managed_subscriptions(username,sub_id,owner_id,plan,quota_gb,expiry,created_at,note,subscription_theme,client_uuid,client_pass) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+            (username,sid,owner_id,plan,quota,expiry,now(),note[:200],subscription_theme,client_uuid,client_pass))
+    return sid
+@app.post('/admin/subscriptions')
+def admin_create_subscription(request:Request,username:str=Form(...),plan:str=Form(''),quota_gb:int=Form(...),expiry:str=Form(...),note:str=Form('')):
+    a=require_account(request,'admin'); username=username.strip(); plan=(plan or '').strip() or 'سفارشی'
+    if len(username)<3 or not 0<=quota_gb<=100000 or expiry_passed(expiry): raise HTTPException(400,'اطلاعات اشتراک معتبر نیست')
+    sid=make_subscription(a['id'],username,plan[:60],quota_gb,expiry,note,get_subscription_theme())
+    audit(a['username'],'subscription.create',f'{username} · {sid}'); return RedirectResponse('/#clients',status_code=303)
+@app.post('/reseller/subscriptions')
+def reseller_create_subscription(
+    request: Request,
+    username: str = Form(...),
+    plan: str = Form(''),
+    quota_gb: int = Form(30),
+    expiry: str = Form(...),
+    note: str = Form(''),
+    theme: str = Form(''),
+):
+    """نماینده فقط می‌تواند اشتراک متعلق به خودش بسازد و قالب همان اشتراک را انتخاب کند."""
+    a = require_account(request, 'reseller')
+    username = username.strip()
+    plan = (plan or '').strip() or 'سفارشی'
+    if len(username) < 3 or not 0 <= quota_gb <= 100000 or expiry_passed(expiry):
+        raise HTTPException(400, 'اطلاعات اشتراک معتبر نیست')
+    # قالب فقط برای کانفیگ‌هایی که خود نماینده می‌سازد؛ در صورت نبود/نامعتبر از قالب پیش‌فرض خودش
+    chosen = (theme or '').strip()
+    if chosen not in SUBSCRIPTION_THEMES:
+        chosen = a.get('default_theme') if a.get('default_theme') in SUBSCRIPTION_THEMES else 'emerald'
+    sid = make_subscription(a['id'], username, plan[:60], quota_gb, expiry, note, chosen)
+    audit(a['username'], 'subscription.create', f'{username} · {sid} · theme={chosen}')
+    return RedirectResponse('/', status_code=303)
+
+@app.post('/reseller/subscription-theme')
+def reseller_set_subscription_theme(request: Request, theme: str = Form(...)):
+    """نماینده فقط قالب پیش‌فرض خودش را عوض می‌کند (روی کانفیگ‌های بعدی خودش اثر دارد)."""
+    a = require_account(request, 'reseller')
+    if theme not in SUBSCRIPTION_THEMES:
+        raise HTTPException(400, 'قالب انتخاب‌شده معتبر نیست')
+    with db() as c:
+        c.execute('UPDATE accounts SET default_theme=? WHERE id=?', (theme, a['id']))
+    audit(a['username'], 'reseller.theme', SUBSCRIPTION_THEMES[theme])
+    return RedirectResponse('/', status_code=303)
+@app.post('/admin/subscriptions/{sub_id}/toggle')
+def toggle_subscription(request:Request,sub_id:str):
+    a=require_account(request,'admin')
+    with db() as c:
+        r=c.execute('SELECT active,username FROM managed_subscriptions WHERE sub_id=?',(sub_id,)).fetchone()
+        if not r: raise HTTPException(404,'اشتراک پیدا نشد')
+        c.execute('UPDATE managed_subscriptions SET active=? WHERE sub_id=?',(0 if r['active'] else 1,sub_id))
+    audit(a['username'],'subscription.toggle',r['username']); return redirect_tab('clients')
+@app.post('/admin/subscriptions/{sub_id}/delete')
+def delete_subscription(request:Request,sub_id:str):
+    a=require_account(request,'admin')
+    with db() as c: c.execute('DELETE FROM managed_subscriptions WHERE sub_id=?',(sub_id,))
+    audit(a['username'],'subscription.delete',sub_id); return redirect_tab('clients')
+
+@app.post('/admin/subscriptions/{sub_id}/reset-traffic')
+def admin_reset_traffic(request: Request, sub_id: str):
+    a = require_account(request, 'admin')
+    with db() as c:
+        r = c.execute('SELECT username FROM managed_subscriptions WHERE sub_id=?', (sub_id,)).fetchone()
+        if not r:
+            raise HTTPException(404, 'اشتراک پیدا نشد')
+        c.execute('UPDATE managed_subscriptions SET used_gb=0 WHERE sub_id=?', (sub_id,))
+    audit(a['username'], 'subscription.reset_traffic', r['username'])
+    return redirect_tab('clients')
+
+@app.post('/admin/subscriptions/{sub_id}/extend')
+def admin_extend_sub(request: Request, sub_id: str, days: int = Form(30)):
+    a = require_account(request, 'admin')
+    days = max(1, min(3650, int(days)))
+    with db() as c:
+        r = c.execute('SELECT username,expiry FROM managed_subscriptions WHERE sub_id=?', (sub_id,)).fetchone()
+        if not r:
+            raise HTTPException(404, 'اشتراک پیدا نشد')
+        try:
+            base = date.fromisoformat(str(r['expiry'])[:10])
+        except Exception:
+            base = date.today()
+        if base < date.today():
+            base = date.today()
+        new_exp = (base + timedelta(days=days)).isoformat()
+        c.execute('UPDATE managed_subscriptions SET expiry=? WHERE sub_id=?', (new_exp, sub_id))
+    audit(a['username'], 'subscription.extend', f"{r['username']} +{days}d")
+    return redirect_tab('clients')
+
+# --- reseller self-service on OWN subscriptions only ---------------------
+def _reseller_owned_sub(account_id: int, sub_id: str):
+    with db() as c:
+        r = c.execute(
+            'SELECT * FROM managed_subscriptions WHERE sub_id=? AND owner_id=?',
+            (sub_id, account_id),
+        ).fetchone()
+    if not r:
+        raise HTTPException(404, 'اشتراک پیدا نشد یا متعلق به شما نیست')
+    return dict(r)
+
+@app.post('/reseller/subscriptions/{sub_id}/toggle')
+def reseller_toggle_sub(request: Request, sub_id: str):
+    a = require_account(request, 'reseller')
+    r = _reseller_owned_sub(a['id'], sub_id)
+    with db() as c:
+        c.execute('UPDATE managed_subscriptions SET active=? WHERE sub_id=? AND owner_id=?',
+                  (0 if r['active'] else 1, sub_id, a['id']))
+    audit(a['username'], 'reseller.sub.toggle', r['username'])
+    return RedirectResponse('/', status_code=303)
+
+@app.post('/reseller/subscriptions/{sub_id}/delete')
+def reseller_delete_sub(request: Request, sub_id: str):
+    a = require_account(request, 'reseller')
+    r = _reseller_owned_sub(a['id'], sub_id)
+    with db() as c:
+        c.execute('DELETE FROM managed_subscriptions WHERE sub_id=? AND owner_id=?', (sub_id, a['id']))
+    audit(a['username'], 'reseller.sub.delete', r['username'])
+    return RedirectResponse('/', status_code=303)
+
+@app.post('/reseller/subscriptions/{sub_id}/reset-traffic')
+def reseller_reset_traffic(request: Request, sub_id: str):
+    a = require_account(request, 'reseller')
+    r = _reseller_owned_sub(a['id'], sub_id)
+    with db() as c:
+        c.execute('UPDATE managed_subscriptions SET used_gb=0 WHERE sub_id=? AND owner_id=?', (sub_id, a['id']))
+    audit(a['username'], 'reseller.sub.reset_traffic', r['username'])
+    return RedirectResponse('/', status_code=303)
+
+@app.post('/reseller/subscriptions/{sub_id}/extend')
+def reseller_extend_sub(request: Request, sub_id: str, days: int = Form(30)):
+    a = require_account(request, 'reseller')
+    r = _reseller_owned_sub(a['id'], sub_id)
+    days = max(1, min(3650, int(days)))
+    try:
+        base = date.fromisoformat(str(r['expiry'])[:10])
+    except Exception:
+        base = date.today()
+    if base < date.today():
+        base = date.today()
+    new_exp = (base + timedelta(days=days)).isoformat()
+    with db() as c:
+        c.execute('UPDATE managed_subscriptions SET expiry=? WHERE sub_id=? AND owner_id=?',
+                  (new_exp, sub_id, a['id']))
+    audit(a['username'], 'reseller.sub.extend', f"{r['username']} +{days}d")
+    return RedirectResponse('/', status_code=303)
+
+# --- resellers ------------------------------------------------------------
+@app.post('/admin/resellers')
+def create_reseller(request:Request,username:str=Form(...),password:str=Form(...),commission:float=Form(0)):
+    a=require_account(request,'admin'); username=username.strip()
+    if len(username)<3 or len(password)<10 or not 0<=commission<=100: raise HTTPException(400,'نام حداقل ۳، رمز حداقل ۱۰ کاراکتر و درصد کمیسیون بین صفر تا صد باشد')
+    try:
+        with db() as c: c.execute('INSERT INTO accounts(username,password_hash,role,created_at,commission) VALUES(?,?,?,?,?)',(username,hash_password(password),'reseller',now(),commission))
+    except sqlite3.IntegrityError: raise HTTPException(409,'این نام کاربری قبلاً ثبت شده است')
+    audit(a['username'],'reseller.create',username); return redirect_tab('resellers')
+@app.post('/admin/resellers/{rid}/toggle')
+def toggle_reseller(request:Request,rid:int):
+    a=require_account(request,'admin')
+    with db() as c:
+        r=c.execute("SELECT active,username FROM accounts WHERE id=? AND role='reseller'",(rid,)).fetchone()
+        if not r: raise HTTPException(404,'نماینده پیدا نشد')
+        c.execute('UPDATE accounts SET active=? WHERE id=?',(0 if r['active'] else 1,rid))
+    audit(a['username'],'reseller.toggle',r['username']); return redirect_tab('resellers')
+# --- subscription appearance settings ------------------------------------
+SUBSCRIPTION_THEMES = {
+    'emerald': 'سبز نئونی',
+    'midnight': 'نیمه‌شب بنفش',
+    'ocean': 'اقیانوسی',
+    'light': 'روشن مینیمال',
+    'crimson': 'قرمز سایبر',
+    'aurora': 'شفق قطبی · چیدمان جدید',
+    'terminal': 'ترمینال · چیدمان فنی',
+    'glass': 'گلس · چیدمان شیشه‌ای',
+    'paper': 'پرمیوم · چیدمان روشن',
+    'goldgreen': 'Gold Green · داشبورد زمردی',
+    'royal': 'رویال کلاسیک · حلقه مصرف',
+    'noir': 'نوآر · نوار زمانی',
+    'pulse': 'پالس نئون · گیج دایره‌ای',
+    'sand': 'شنی گرم · کارت‌های آماری'
+}
+
+@app.post('/admin/subscription-theme')
+def set_subscription_theme(request:Request, theme:str=Form(...)):
+    a=require_account(request,'admin')
+    if theme not in SUBSCRIPTION_THEMES:
+        raise HTTPException(400,'قالب انتخاب‌شده معتبر نیست')
+    with db() as c:
+        c.execute("INSERT INTO panel_settings(setting_key,setting_value) VALUES('subscription_theme',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value",(theme,))
+    audit(a['username'],'subscription.theme',SUBSCRIPTION_THEMES[theme])
+    return redirect_tab('subscription-design')
+
+# --- subscription endpoints ----------------------------------------------
+def get_subscription_theme():
+    with db() as c:
+        row=c.execute("SELECT setting_value FROM panel_settings WHERE setting_key='subscription_theme'").fetchone()
+    value=row['setting_value'] if row else 'emerald'
+    return value if value in SUBSCRIPTION_THEMES else 'emerald'
+
+def _preview_subscription_page(request:Request, theme:str|None):
+    """Render sample subscription page for any theme without activating it."""
+    chosen = (theme or '').strip()
+    if chosen not in SUBSCRIPTION_THEMES:
+        chosen = get_subscription_theme()
+    sample={'username':'sample_user','active':True,'used_bytes':12*1024**3,'limit_bytes':50*1024**3,'expiry':date.today().isoformat()}
+    return templates.TemplateResponse('subscription.html',{'request':request,'user':sample,'active':True,'remaining_days':30,'traffic_percent':24,'raw_sub_url':'https://example.invalid/sub/preview-only','format_bytes':format_bytes,'subscription_theme':chosen})
+
+@app.get('/admin/subscription-preview',response_class=HTMLResponse)
+def subscription_preview(request:Request, theme:str=''):
+    require_account(request,'admin')
+    return _preview_subscription_page(request, theme)
+
+@app.get('/reseller/subscription-preview',response_class=HTMLResponse)
+def reseller_subscription_preview(request:Request, theme:str=''):
+    require_account(request,'reseller')
+    return _preview_subscription_page(request, theme)
+
+@app.get('/s/{subscription_id}',response_class=HTMLResponse)
+def subscription_page(request:Request,subscription_id:str):
+    r = get_sub_row(subscription_id)
+    if not r: raise HTTPException(404,'اشتراک پیدا نشد')
+    limit=float(r['quota_gb'] or 0)*1024**3; used=int(float(r['used_gb'] or 0)*1024**3)
+    ok, _reason = sub_is_servable(r)
+    try: remaining=(date.fromisoformat(str(r['expiry'])[:10])-date.today()).days
+    except Exception: remaining=None
+    sub={'username':r['username'],'active':ok,'used_bytes':used,'limit_bytes':limit,'expiry':r['expiry'],'status':'فعال' if ok else 'غیرفعال'}
+    percent=min(100,round((used/limit)*100)) if limit else 0
+    r = ensure_client_creds(r)
+    raw=str(request.url_for('raw_subscription',subscription_id=subscription_id))
+    clash_url = str(request.base_url).rstrip('/') + f'/sub/{subscription_id}/clash'
+    links = subscription_share_links(r) if ok else []
+    return templates.TemplateResponse('subscription.html',{
+        'request':request,'user':sub,'active':ok,'remaining_days':remaining,'traffic_percent':percent,
+        'raw_sub_url':raw,'clash_sub_url':clash_url,'link_count':len(links),
+        'format_bytes':format_bytes,
+        'subscription_theme':(r.get('subscription_theme') if r.get('subscription_theme') in SUBSCRIPTION_THEMES else get_subscription_theme())})
+
+@app.get('/sub/{subscription_id}',response_class=PlainTextResponse,name='raw_subscription')
+def raw_subscription(subscription_id:str, format: str = Query('base64')):
+    r = get_sub_row(subscription_id)
+    if not r: raise HTTPException(404,'اشتراک پیدا نشد')
+    ok, reason = sub_is_servable(r)
+    if not ok: raise HTTPException(410, reason)
+    r = ensure_client_creds(r)
+    fmt = (format or 'base64').lower()
+    if fmt in ('plain', 'text', 'raw'):
+        body = subscription_payload_text(r)
+        return PlainTextResponse(body, media_type='text/plain; charset=utf-8')
+    if fmt == 'clash':
+        return PlainTextResponse(subscription_payload_clash(r), media_type='text/yaml; charset=utf-8')
+    # default: base64 list of share links (v2rayN / many clients)
+    return PlainTextResponse(subscription_payload_base64(r), media_type='text/plain; charset=utf-8')
+
+@app.get('/sub/{subscription_id}/clash', response_class=PlainTextResponse)
+def clash_subscription(subscription_id: str):
+    r = get_sub_row(subscription_id)
+    if not r: raise HTTPException(404, 'اشتراک پیدا نشد')
+    ok, reason = sub_is_servable(r)
+    if not ok: raise HTTPException(410, reason)
+    r = ensure_client_creds(r)
+    return PlainTextResponse(subscription_payload_clash(r), media_type='text/yaml; charset=utf-8')
+
+# --- APIs / agent telemetry ----------------------------------------------
+@app.get('/api/health')
+def health(): return {'ok':True,'product':'Multi-Tunnel Panel','version':'1.1.0','mode':'demo' if DEMO_MODE else 'management-core'}
+@app.get('/api/overview')
+def api_overview(request:Request):
+    require_account(request,'admin')
+    with db() as c:
+        return {'nodes':c.execute('SELECT COUNT(*) FROM nodes').fetchone()[0],'online_nodes':c.execute("SELECT COUNT(*) FROM nodes WHERE status='online'").fetchone()[0], 'inbounds':c.execute('SELECT COUNT(*) FROM inbounds').fetchone()[0], 'outbounds':c.execute('SELECT COUNT(*) FROM outbounds').fetchone()[0], 'subscriptions':c.execute('SELECT COUNT(*) FROM managed_subscriptions').fetchone()[0]}
+@app.post('/api/nodes/heartbeat')
+def node_heartbeat(payload:dict,authorization:str|None=Header(default=None)):
+    token=(authorization or '').removeprefix('Bearer ')
+    if not API_TOKEN or API_TOKEN.startswith('CHANGE-') or not secrets.compare_digest(token,API_TOKEN): raise HTTPException(401,'Node API token is not configured or invalid')
+    node_id=str(payload.get('node_id',''))
+    with db() as c:
+        r=c.execute('SELECT id FROM nodes WHERE id=?',(node_id,)).fetchone()
+        if not r: raise HTTPException(404,'Node must be registered by admin first')
+        c.execute('UPDATE nodes SET status=?,cpu=?,ram=?,disk=?,last_seen=? WHERE id=?',('online',float(payload.get('cpu_percent',0)),float(payload.get('memory_percent',0)),float(payload.get('disk_percent',0)),now(),node_id))
+    return {'accepted':True,'node_id':node_id}
+def _require_node_token(authorization: str | None):
+    token = (authorization or '').removeprefix('Bearer ')
+    if not API_TOKEN or API_TOKEN.startswith('CHANGE-') or not secrets.compare_digest(token, API_TOKEN):
+        raise HTTPException(401, 'Node API token is not configured or invalid')
+
+def _node_exists(node_id: str):
+    with db() as c:
+        if not c.execute('SELECT id FROM nodes WHERE id=?', (node_id,)).fetchone():
+            raise HTTPException(404, 'Unknown node')
+
+@app.get('/api/nodes/{node_id}/desired-outbounds')
+def desired_outbounds(node_id:str, authorization:str|None=Header(default=None)):
+    _require_node_token(authorization)
+    _node_exists(node_id)
+    with db() as c:
+        rows=c.execute('SELECT id,name,type,config_json FROM outbounds WHERE node_id=? AND enabled=1 ORDER BY id',(node_id,)).fetchall()
+    result=[]
+    for r in rows:
+        try: cfg=json.loads(r['config_json'])
+        except Exception: continue
+        result.append({'id':r['id'],'name':r['name'],'type':r['type'],'config':cfg})
+    return {'node_id':node_id,'outbounds':result,'generated_at':now()}
+
+@app.get('/api/nodes/{node_id}/desired-users')
+def desired_users(node_id: str, authorization: str | None = Header(default=None)):
+    """Active subscription identities that must exist on this node's proxy core."""
+    _require_node_token(authorization)
+    _node_exists(node_id)
+    users = []
+    with db() as c:
+        # All currently servable subscriptions (shared multi-node catalogue model)
+        rows = c.execute(
+            '''SELECT sub_id, username, client_uuid, client_pass, quota_gb, used_gb, expiry, active
+               FROM managed_subscriptions WHERE active=1 ORDER BY id ASC'''
+        ).fetchall()
+        # Inbounds on this node drive which protocols the agent should inject users into
+        inbounds = c.execute(
+            '''SELECT id, name, protocol, port, config_json FROM inbounds
+               WHERE node_id=? AND enabled=1 ORDER BY id ASC''',
+            (node_id,),
+        ).fetchall()
+    for row in rows:
+        r = dict(row)
+        ok, _ = sub_is_servable(r)
+        if not ok:
+            continue
+        r = ensure_client_creds(r)
+        users.append({
+            'sub_id': r['sub_id'],
+            'username': r['username'],
+            'uuid': r['client_uuid'],
+            'password': r['client_pass'],
+        })
+    ib = []
+    for row in inbounds:
+        d = dict(row)
+        if d['protocol'] not in PROXY_INBOUND_PROTOCOLS:
+            continue
+        cfg = load_inbound_cfg(d)
+        ib.append({
+            'id': d['id'],
+            'name': d['name'],
+            'protocol': d['protocol'],
+            'port': d['port'],
+            'tag': f"mt-in-{d['id']}",
+            'config': cfg,
+        })
+    return {
+        'node_id': node_id,
+        'users': users,
+        'inbounds': ib,
+        'user_count': len(users),
+        'generated_at': now(),
+    }
+
+@app.get('/api/nodes/{node_id}/desired-state')
+def desired_state(node_id: str, authorization: str | None = Header(default=None)):
+    """Combined desired outbounds + users for one agent poll."""
+    _require_node_token(authorization)
+    _node_exists(node_id)
+    with db() as c:
+        ob_rows=c.execute('SELECT id,name,type,config_json FROM outbounds WHERE node_id=? AND enabled=1 ORDER BY id',(node_id,)).fetchall()
+        sub_rows=c.execute('SELECT sub_id, username, client_uuid, client_pass, quota_gb, used_gb, expiry, active FROM managed_subscriptions WHERE active=1 ORDER BY id ASC').fetchall()
+        ib_rows=c.execute('SELECT id, name, protocol, port, config_json FROM inbounds WHERE node_id=? AND enabled=1 ORDER BY id ASC',(node_id,)).fetchall()
+    outbounds=[]
+    for r in ob_rows:
+        try: cfg=json.loads(r['config_json'])
+        except Exception: continue
+        outbounds.append({'id':r['id'],'name':r['name'],'type':r['type'],'config':cfg})
+    users=[]
+    for row in sub_rows:
+        r=dict(row)
+        ok,_=sub_is_servable(r)
+        if not ok: continue
+        r=ensure_client_creds(r)
+        users.append({'sub_id':r['sub_id'],'username':r['username'],'uuid':r['client_uuid'],'password':r['client_pass']})
+    inbounds=[]
+    for row in ib_rows:
+        d=dict(row)
+        if d['protocol'] not in PROXY_INBOUND_PROTOCOLS: continue
+        cfg=load_inbound_cfg(d)
+        inbounds.append({'id':d['id'],'name':d['name'],'protocol':d['protocol'],'port':d['port'],'tag':f"mt-in-{d['id']}",'config':cfg})
+    return {'node_id':node_id,'outbounds':outbounds,'users':users,'inbounds':inbounds,'user_count':len(users),'generated_at':now()}
+
+@app.get('/api/state')
+def state(request:Request):
+    require_account(request,'admin')
+    with db() as c:
+        outbounds=[dict(x) for x in c.execute(
+            'SELECT id,name,type,node_id,enabled,created_at FROM outbounds ORDER BY id DESC LIMIT ?',
+            (LIST_HARD_CAP,)).fetchall()]
+    nodes, nodes_total = all_nodes(limit=LIST_HARD_CAP)
+    subs, subs_total = all_subs(limit=LIST_HARD_CAP)
+    return {
+        'nodes': nodes, 'nodes_total': nodes_total,
+        'subscriptions': subs, 'subscriptions_total': subs_total,
+        'outbounds': outbounds,
+        'inbounds_note': 'Definitions are stored in the control panel; not applied to protocol daemons yet.',
+        'list_hard_cap': LIST_HARD_CAP,
+    }
+
+@app.get('/robots.txt',response_class=PlainTextResponse)
+def robots(): return 'User-agent: *\nDisallow: /\n'
