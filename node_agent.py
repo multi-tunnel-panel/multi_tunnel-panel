@@ -446,7 +446,10 @@ def merge_xray_users(existing, inbounds, users):
             inbound['settings']=settings
         elif protocol=='shadowsocks':
             if ulist:
-                settings['password']=ulist[0]['password']
+                if len(ulist)==1:
+                    settings['password']=ulist[0]['password']
+                else:
+                    settings['clients']=[{'password':u['password'],'email':u.get('email',u['name'])} for u in ulist]
                 inbound['settings']=settings
     doc['inbounds']=ibs
     return doc
