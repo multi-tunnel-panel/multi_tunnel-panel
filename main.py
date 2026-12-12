@@ -105,6 +105,13 @@ def init_db():
           device_key TEXT UNIQUE NOT NULL, device_name TEXT NOT NULL,
           client_uuid TEXT NOT NULL, client_pass TEXT NOT NULL,
           active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_seen TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS node_device_counters(
+          node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          sub_id TEXT NOT NULL REFERENCES managed_subscriptions(sub_id) ON DELETE CASCADE,
+          device_key TEXT NOT NULL, uplink_bytes INTEGER NOT NULL DEFAULT 0,
+          downlink_bytes INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+          PRIMARY KEY(node_id,sub_id,device_key));
+
 
         ''')
         # Safe additive migrations for databases created by earlier demo builds.
@@ -131,6 +138,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_subs_username ON managed_subscriptions(username);
         CREATE INDEX IF NOT EXISTS idx_subs_assigned_node ON managed_subscriptions(assigned_node_id, active);
         CREATE INDEX IF NOT EXISTS idx_devices_sub_active ON subscription_devices(sub_id, active);
+        CREATE INDEX IF NOT EXISTS idx_node_device_counters_sub ON node_device_counters(sub_id);
         CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
         CREATE INDEX IF NOT EXISTS idx_nodes_created ON nodes(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_inbounds_node ON inbounds(node_id);
@@ -1423,14 +1431,15 @@ def node_traffic_report(payload:dict,authorization:str|None=Header(default=None)
             if up<0 or down<0 or up>2**63-1 or down>2**63-1: continue
             exists=c.execute('SELECT sub_id FROM managed_subscriptions WHERE sub_id=?',(sub_id,)).fetchone()
             if not exists: continue
-            old=c.execute('SELECT uplink_bytes,downlink_bytes FROM node_user_counters WHERE node_id=? AND sub_id=?',(node_id,sub_id)).fetchone()
+            device_key=str(sample.get('device_key') or 'legacy')[:120]
+            old=c.execute('SELECT uplink_bytes,downlink_bytes FROM node_device_counters WHERE node_id=? AND sub_id=? AND device_key=?',(node_id,sub_id,device_key)).fetchone()
             delta_up=up if not old or up<old['uplink_bytes'] else up-old['uplink_bytes']
             delta_down=down if not old or down<old['downlink_bytes'] else down-old['downlink_bytes']
             delta=max(0,delta_up)+max(0,delta_down)
-            c.execute('''INSERT INTO node_user_counters(node_id,sub_id,uplink_bytes,downlink_bytes,updated_at)
-                         VALUES(?,?,?,?,?) ON CONFLICT(node_id,sub_id) DO UPDATE SET
+            c.execute('''INSERT INTO node_device_counters(node_id,sub_id,device_key,uplink_bytes,downlink_bytes,updated_at)
+                         VALUES(?,?,?,?,?,?) ON CONFLICT(node_id,sub_id,device_key) DO UPDATE SET
                          uplink_bytes=excluded.uplink_bytes,downlink_bytes=excluded.downlink_bytes,updated_at=excluded.updated_at''',
-                      (node_id,sub_id,up,down,now()))
+                      (node_id,sub_id,device_key,up,down,now()))
             if delta:
                 before=c.execute('SELECT username,quota_gb,used_gb FROM managed_subscriptions WHERE sub_id=?',(sub_id,)).fetchone()
                 increment=delta/(1024**3)
