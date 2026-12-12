@@ -979,7 +979,7 @@ def admin_extend_sub(request: Request, sub_id: str, days: int = Form(30)):
 def _bulk_apply_subscriptions(account, sub_ids, action, reseller=False, days=30):
     ids=list(dict.fromkeys([str(x).strip() for x in (sub_ids or []) if str(x).strip()]))[:200]
     if not ids: raise HTTPException(400,'حداقل یک اشتراک انتخاب کنید')
-    if action not in {'enable','disable','toggle','reset_traffic','delete','extend'}:
+    if action not in {'enable','disable','toggle','reset_traffic','delete','extend','rebalance'}:
         raise HTTPException(400,'عملیات گروهی نامعتبر است')
     if action=='extend': days=max(1,min(3650,int(days)))
     changed=0
@@ -997,6 +997,11 @@ def _bulk_apply_subscriptions(account, sub_ids, action, reseller=False, days=30)
                 c.execute('UPDATE managed_subscriptions SET active=? WHERE sub_id=?',(active,sid))
             elif action=='reset_traffic':
                 c.execute('UPDATE managed_subscriptions SET used_gb=0 WHERE sub_id=?',(sid,))
+            elif action=='rebalance':
+                if reseller: raise HTTPException(403,'تغییر نود فقط توسط مدیر مجاز است')
+                c.execute('UPDATE managed_subscriptions SET assigned_node_id=NULL WHERE sub_id=?',(sid,))
+                target=choose_least_loaded_node(c)
+                c.execute('UPDATE managed_subscriptions SET assigned_node_id=? WHERE sub_id=?',(target,sid))
             elif action=='delete':
                 c.execute('DELETE FROM managed_subscriptions WHERE sub_id=?',(sid,))
             elif action=='extend':
