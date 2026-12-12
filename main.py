@@ -1185,7 +1185,8 @@ def render_subscription_page(request:Request, subscription_id:str, device_key:st
         link_sub=r
     links=subscription_share_links(link_sub) if ok else []
     device_views=[{'name':d['device_name'],'url':str(request.base_url).rstrip('/')+f'/s/{subscription_id}/device/{d["device_key"]}',
-                   'active':True,'last_seen':d.get('last_seen') or 'هنوز استفاده نشده'} for d in devices]
+                   'active':True,'last_seen':d.get('last_seen') or 'هنوز استفاده نشده',
+                   'revoke_url':str(request.base_url).rstrip('/')+f'/s/{subscription_id}/device/{d["device_key"]}/revoke'} for d in devices]
     return templates.TemplateResponse('subscription.html',{
         'request':request,'user':sub,'active':ok,'remaining_days':remaining,'traffic_percent':percent,
         'raw_sub_url':raw,'clash_sub_url':clash_url,'link_count':len(links),
