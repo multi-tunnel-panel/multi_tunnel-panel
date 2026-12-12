@@ -21,6 +21,14 @@ templates = Jinja2Templates(directory=str(BASE / 'templates'))
 API_TOKEN = os.getenv('MULTITUNNEL_API_TOKEN', 'CHANGE-ME-BEFORE-PRODUCTION')
 DEMO_MODE = os.getenv('MULTITUNNEL_DEMO', '0') == '1'
 
+# Refuse predictable deployment secrets outside explicit demo mode.
+if not DEMO_MODE:
+    if SESSION_SECRET.startswith(('CHANGE-', 'REPLACE_')) or len(SESSION_SECRET) < 32:
+        raise RuntimeError('Set a random MULTITUNNEL_SESSION_SECRET (at least 32 characters) in .env')
+    if API_TOKEN.startswith(('CHANGE-', 'REPLACE_')) or len(API_TOKEN) < 32:
+        raise RuntimeError('Set a random MULTITUNNEL_API_TOKEN (at least 32 characters) in .env')
+
+
 # --- database / migrations -------------------------------------------------
 # Scale defaults: page size for admin/reseller lists (override via env)
 PAGE_SIZE = max(10, min(200, int(os.getenv('MULTITUNNEL_PAGE_SIZE', '50'))))
@@ -134,8 +142,11 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_accounts_role ON accounts(role);
         ''')
         if not c.execute("SELECT id FROM accounts WHERE role='admin' LIMIT 1").fetchone():
+            initial_password=os.getenv('MULTITUNNEL_ADMIN_PASSWORD','')
+            if len(initial_password)<12 or initial_password.startswith('REPLACE_'):
+                raise RuntimeError('Set MULTITUNNEL_ADMIN_PASSWORD to a strong password (12+ characters) before first startup')
             c.execute('INSERT INTO accounts(username,password_hash,role,created_at) VALUES(?,?,?,?)',(
-                os.getenv('MULTITUNNEL_ADMIN_USER','admin'),hash_password(os.getenv('MULTITUNNEL_ADMIN_PASSWORD','Admin@12345')),'admin',now()))
+                os.getenv('MULTITUNNEL_ADMIN_USER','admin'),hash_password(initial_password),'admin',now()))
         if not c.execute("SELECT setting_key FROM panel_settings WHERE setting_key='subscription_theme'").fetchone():
             c.execute("INSERT INTO panel_settings(setting_key,setting_value) VALUES('subscription_theme','emerald')")
 init_db()
